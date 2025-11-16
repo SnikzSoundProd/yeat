@@ -16,10 +16,442 @@
 #include <functional>
 #include <algorithm>
 
+#include <fstream>
+#include <sstream>
+#include <iomanip>
+#include <ctime>
 #ifndef M_PI
     #define M_PI 3.14159265358979323846
 #endif
 
+#define MAX_MOUSE_DELTA 500.0f  // Максимальное смещение мыши за кадр
+#define MOUSE_SMOOTHING 0.85f   // Сглаживание резких движений
+// ============================================================================
+// Математика
+// ============================================================================
+struct Vec3 {
+    float x, y, z;
+    
+    Vec3(float x = 0, float y = 0, float z = 0) : x(x), y(y), z(z) {}
+    
+    Vec3 operator+(const Vec3& v) const { return {x + v.x, y + v.y, z + v.z}; }
+    Vec3 operator-(const Vec3& v) const { return {x - v.x, y - v.y, z - v.z}; }
+    Vec3 operator*(float s) const { return {x * s, y * s, z * s}; }
+    
+    Vec3& operator+=(const Vec3& v) { x += v.x; y += v.y; z += v.z; return *this; }
+    Vec3& operator-=(const Vec3& v) { x -= v.x; y -= v.y; z -= v.z; return *this; }
+    
+    friend Vec3 operator*(float s, const Vec3& v) { return {v.x * s, v.y * s, v.z * s}; }
+    
+    float length() const { return std::sqrt(x*x + y*y + z*z); }
+    Vec3 normalized() const { 
+        float len = length();
+        return len > 0 ? Vec3(x/len, y/len, z/len) : Vec3(0, 0, 0);
+    }
+    
+    Vec3 cross(const Vec3& v) const {
+        return {y * v.z - z * v.y, z * v.x - x * v.z, x * v.y - y * v.x};
+    }
+    
+    float dot(const Vec3& v) const {
+        return x * v.x + y * v.y + z * v.z;
+    }
+};
+
+// Координаты чанка (целочисленные)
+struct ChunkCoord {
+    int x, z;
+    
+    bool operator==(const ChunkCoord& other) const {
+        return x == other.x && z == other.z;
+    }
+    
+    bool operator<(const ChunkCoord& other) const {
+        if (x != other.x) return x < other.x;
+        return z < other.z;
+    }
+};
+
+// Хэш для unordered_map
+namespace std {
+    template<>
+    struct hash<ChunkCoord> {
+        size_t operator()(const ChunkCoord& c) const {
+            return hash<int>()(c.x) ^ (hash<int>()(c.z) << 1);
+        }
+    };
+}
+
+enum LODLevel {
+    LOD_HIGH = 0,    // Близко: полная детализация
+    LOD_MEDIUM = 1,  // Средне: упрощённая модель
+    LOD_LOW = 2,     // Далеко: очень простая
+    LOD_CULLED = 3   // За пределами видимости
+};
+
+struct LODSettings {
+    float highDistance = 30.0f;
+    float mediumDistance = 60.0f;
+    float lowDistance = 100.0f;
+    float cullDistance = 150.0f;
+};
+
+// ============================================================================
+// СИСТЕМА БИОМОВ
+// ============================================================================
+enum BiomeType {
+    CITY_CENTER,      // 0-100м: плотная застройка
+    CITY_OUTSKIRTS,   // 100-200м: редкие здания
+    TRANSITION,       // 200-250м: смешанная зона
+    FOREST_EDGE,      // 250-350м: редкий лес
+    DEEP_FOREST       // 350+м: густой лес
+};
+
+enum CameraMode {
+    CAMERA_FIRST_PERSON,
+    CAMERA_SPECTATOR
+};
+
+// ============================================================================
+// 📊 LOGGING & METRICS SYSTEM
+// ============================================================================
+
+// Уровни логирования
+enum LogLevel {
+    LOG_DEBUG,
+    LOG_INFO,
+    LOG_WARNING,
+    LOG_ERROR
+};
+
+// ============================================================================
+// Logger - Запись в файл и консоль
+// ============================================================================
+class Logger {
+private:
+    std::ofstream logFile;
+    std::string filename;
+    LogLevel minLevel;
+    bool logToConsole;
+    bool logToFile;
+    
+    std::string getCurrentTimestamp() const {
+        time_t now = time(nullptr);
+        tm* timeinfo = localtime(&now);
+        
+        char buffer[80];
+        strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", timeinfo);
+        return std::string(buffer);
+    }
+    
+    std::string levelToString(LogLevel level) const {
+        switch(level) {
+            case LOG_DEBUG:   return "[DEBUG]";
+            case LOG_INFO:    return "[INFO] ";
+            case LOG_WARNING: return "[WARN] ";
+            case LOG_ERROR:   return "[ERROR]";
+            default:          return "[?????]";
+        }
+    }
+    
+    std::string levelToEmoji(LogLevel level) const {
+        switch(level) {
+            case LOG_DEBUG:   return "🔍";
+            case LOG_INFO:    return "ℹ️ ";
+            case LOG_WARNING: return "⚠️ ";
+            case LOG_ERROR:   return "❌";
+            default:          return "❓";
+        }
+    }
+    
+public:
+    Logger(const std::string& filename = "winterfall.log", 
+           LogLevel minLevel = LOG_INFO,
+           bool console = true,
+           bool file = true)
+        : filename(filename), minLevel(minLevel), 
+          logToConsole(console), logToFile(file) {
+        
+        if (logToFile) {
+            logFile.open(filename, std::ios::out | std::ios::app);
+            if (logFile.is_open()) {
+                logFile << "\n";
+                logFile << "========================================\n";
+                logFile << "Session started: " << getCurrentTimestamp() << "\n";
+                logFile << "========================================\n";
+                logFile.flush();
+            }
+        }
+    }
+    
+    ~Logger() {
+        if (logFile.is_open()) {
+            logFile << "========================================\n";
+            logFile << "Session ended: " << getCurrentTimestamp() << "\n";
+            logFile << "========================================\n\n";
+            logFile.close();
+        }
+    }
+    
+    void log(LogLevel level, const std::string& message) {
+        if (level < minLevel) return;
+        
+        std::string timestamp = getCurrentTimestamp();
+        std::string levelStr = levelToString(level);
+        std::string emoji = levelToEmoji(level);
+        
+        // Консоль
+        if (logToConsole) {
+            std::cout << emoji << " " << message << std::endl;
+        }
+        
+        // Файл
+        if (logToFile && logFile.is_open()) {
+            logFile << timestamp << " " << levelStr << " " << message << "\n";
+            logFile.flush();
+        }
+    }
+    
+    void debug(const std::string& msg) { log(LOG_DEBUG, msg); }
+    void info(const std::string& msg) { log(LOG_INFO, msg); }
+    void warning(const std::string& msg) { log(LOG_WARNING, msg); }
+    void error(const std::string& msg) { log(LOG_ERROR, msg); }
+    
+    // Логирование с форматированием
+    template<typename... Args>
+    void logf(LogLevel level, const std::string& format, Args... args) {
+        char buffer[1024];
+        snprintf(buffer, sizeof(buffer), format.c_str(), args...);
+        log(level, std::string(buffer));
+    }
+};
+
+// ============================================================================
+// BiomeStats - Статистика по биомам
+// ============================================================================
+struct BiomeStats {
+    std::string name;
+    float timeSpent;      // Секунды
+    int visitCount;       // Количество посещений
+    float lastVisitTime;  // Когда последний раз был
+    
+    BiomeStats(const std::string& n = "Unknown") 
+        : name(n), timeSpent(0), visitCount(0), lastVisitTime(0) {}
+    
+    float getPercentage(float totalTime) const {
+        return totalTime > 0 ? (timeSpent / totalTime) * 100.0f : 0.0f;
+    }
+};
+
+// ============================================================================
+// MetricsCollector - Сбор метрик
+// ============================================================================
+class MetricsCollector {
+private:
+    Logger& logger;
+    
+    // Таймеры
+    float metricsTimer;
+    float metricsInterval;
+    float sessionTime;
+    
+    // Статистика по биомам
+    std::map<BiomeType, BiomeStats> biomeStats;
+    BiomeType currentBiome;
+    float biomeEnterTime;
+    
+    // Performance метрики
+    int frameCount;
+    float fpsSum;
+    int fpsReadings;
+    
+    // Мир
+    int maxChunks;
+    int maxBirds;
+    int maxSnowParticles;
+    
+    std::string biomeToString(BiomeType biome) const {
+        switch(biome) {
+            case CITY_CENTER:    return "City Center";
+            case CITY_OUTSKIRTS: return "City Outskirts";
+            case TRANSITION:     return "Transition Zone";
+            case FOREST_EDGE:    return "Forest Edge";
+            case DEEP_FOREST:    return "Deep Forest";
+            default:             return "Unknown";
+        }
+    }
+    
+    void initBiomeStats() {
+        biomeStats[CITY_CENTER] = BiomeStats("City Center");
+        biomeStats[CITY_OUTSKIRTS] = BiomeStats("City Outskirts");
+        biomeStats[TRANSITION] = BiomeStats("Transition Zone");
+        biomeStats[FOREST_EDGE] = BiomeStats("Forest Edge");
+        biomeStats[DEEP_FOREST] = BiomeStats("Deep Forest");
+    }
+    
+public:
+    MetricsCollector(Logger& log, float interval = 30.0f) 
+        : logger(log), metricsTimer(0), metricsInterval(interval),
+          sessionTime(0), currentBiome(CITY_CENTER), biomeEnterTime(0),
+          frameCount(0), fpsSum(0), fpsReadings(0),
+          maxChunks(0), maxBirds(0), maxSnowParticles(0) {
+        
+        initBiomeStats();
+        logger.info("📊 MetricsCollector initialized (interval: " + 
+                   std::to_string((int)interval) + "s)");
+    }
+    
+    void update(float dt, BiomeType biome, const Vec3& playerPos, 
+                int chunks, int birds, int snowParticles, int fps) {
+        
+        sessionTime += dt;
+        metricsTimer += dt;
+        
+        // Обновляем статистику биома
+        if (biome != currentBiome) {
+            // Сохраняем время в предыдущем биоме
+            float timeInBiome = sessionTime - biomeEnterTime;
+            biomeStats[currentBiome].timeSpent += timeInBiome;
+            
+            // Переходим в новый биом
+            currentBiome = biome;
+            biomeEnterTime = sessionTime;
+            biomeStats[currentBiome].visitCount++;
+            biomeStats[currentBiome].lastVisitTime = sessionTime;
+            
+            logger.info("🌍 Biome changed: " + biomeToString(biome));
+        }
+        
+        // Собираем FPS
+        fpsSum += fps;
+        fpsReadings++;
+        frameCount++;
+        
+        // Отслеживаем максимумы
+        if (chunks > maxChunks) maxChunks = chunks;
+        if (birds > maxBirds) maxBirds = birds;
+        if (snowParticles > maxSnowParticles) maxSnowParticles = snowParticles;
+        
+        // Периодический отчёт
+        if (metricsTimer >= metricsInterval) {
+            generateReport(playerPos, chunks, birds, snowParticles, fps);
+            metricsTimer = 0;
+        }
+    }
+    
+    void generateReport(const Vec3& playerPos, int chunks, int birds, 
+                       int snowParticles, int currentFPS) {
+        
+        // Обновляем время в текущем биоме
+        float timeInCurrentBiome = sessionTime - biomeEnterTime;
+        biomeStats[currentBiome].timeSpent += timeInCurrentBiome;
+        biomeEnterTime = sessionTime;
+        
+        float avgFPS = fpsReadings > 0 ? fpsSum / fpsReadings : 0;
+        
+        logger.log(LOG_INFO, "");
+        logger.log(LOG_INFO, "========================================");
+        logger.log(LOG_INFO, "📊 METRICS REPORT");
+        logger.log(LOG_INFO, "========================================");
+        
+        // Время сессии
+        int minutes = (int)(sessionTime / 60);
+        int seconds = (int)sessionTime % 60;
+        logger.logf(LOG_INFO, "⏱️  Session time: %dm %ds", minutes, seconds);
+        
+        // Текущая позиция
+        logger.logf(LOG_INFO, "📍 Player position: (%.1f, %.1f, %.1f)", 
+                   playerPos.x, playerPos.y, playerPos.z);
+        
+        // Текущий биом
+        logger.log(LOG_INFO, "🌍 Current biome: " + biomeToString(currentBiome));
+        
+        // Статистика по биомам
+        logger.log(LOG_INFO, "");
+        logger.log(LOG_INFO, "🗺️  Biome Statistics:");
+        
+        for (const auto& [biome, stats] : biomeStats) {
+            if (stats.timeSpent > 0) {
+                float percentage = stats.getPercentage(sessionTime);
+                int mins = (int)(stats.timeSpent / 60);
+                int secs = (int)stats.timeSpent % 60;
+                
+                logger.logf(LOG_INFO, "   %s: %dm %ds (%.1f%%) - visited %d times",
+                           stats.name.c_str(), mins, secs, percentage, stats.visitCount);
+            }
+        }
+        
+        // Performance
+        logger.log(LOG_INFO, "");
+        logger.log(LOG_INFO, "⚡ Performance:");
+        logger.logf(LOG_INFO, "   FPS: %d (avg: %.1f)", currentFPS, avgFPS);
+        logger.logf(LOG_INFO, "   Chunks: %d (max: %d)", chunks, maxChunks);
+        logger.logf(LOG_INFO, "   Birds: %d (max: %d)", birds, maxBirds);
+        logger.logf(LOG_INFO, "   Snow particles: %d (max: %d)", 
+                   snowParticles, maxSnowParticles);
+        
+        logger.log(LOG_INFO, "========================================");
+        logger.log(LOG_INFO, "");
+        
+        // Сброс счётчиков FPS
+        fpsSum = 0;
+        fpsReadings = 0;
+    }
+    
+    void generateFinalReport() {
+        logger.log(LOG_INFO, "");
+        logger.log(LOG_INFO, "========================================");
+        logger.log(LOG_INFO, "📊 FINAL SESSION REPORT");
+        logger.log(LOG_INFO, "========================================");
+        
+        int totalMinutes = (int)(sessionTime / 60);
+        int totalSeconds = (int)sessionTime % 60;
+        logger.logf(LOG_INFO, "⏱️  Total session time: %dm %ds", 
+                   totalMinutes, totalSeconds);
+        
+        logger.log(LOG_INFO, "");
+        logger.log(LOG_INFO, "🗺️  Time spent in biomes:");
+        
+        // Сортируем по времени (больше → меньше)
+        std::vector<std::pair<BiomeType, BiomeStats>> sorted;
+        for (const auto& pair : biomeStats) {
+            sorted.push_back(pair);
+        }
+        std::sort(sorted.begin(), sorted.end(), 
+                 [](const auto& a, const auto& b) {
+                     return a.second.timeSpent > b.second.timeSpent;
+                 });
+        
+        for (const auto& [biome, stats] : sorted) {
+            if (stats.timeSpent > 0) {
+                float percentage = stats.getPercentage(sessionTime);
+                int mins = (int)(stats.timeSpent / 60);
+                int secs = (int)stats.timeSpent % 60;
+                
+                logger.logf(LOG_INFO, "   %s: %dm %ds (%.1f%%)",
+                           stats.name.c_str(), mins, secs, percentage);
+            }
+        }
+        
+        logger.log(LOG_INFO, "");
+        logger.log(LOG_INFO, "📈 Peak values:");
+        logger.logf(LOG_INFO, "   Max chunks: %d", maxChunks);
+        logger.logf(LOG_INFO, "   Max birds: %d", maxBirds);
+        logger.logf(LOG_INFO, "   Max snow particles: %d", maxSnowParticles);
+        
+        logger.log(LOG_INFO, "========================================");
+    }
+    
+    void setInterval(float seconds) {
+        metricsInterval = seconds;
+        logger.logf(LOG_INFO, "📊 Metrics interval set to %.0f seconds", seconds);
+    }
+    
+    float getSessionTime() const { return sessionTime; }
+    const BiomeStats& getBiomeStats(BiomeType biome) const {
+        return biomeStats.at(biome);
+    }
+};
 // ============================================================================
 // DATA-DRIVEN DESIGN: Конфигурация игры
 // ============================================================================
@@ -97,73 +529,102 @@ public:
 };
 
 // ============================================================================
-// Математика
+// Frustum Culling
 // ============================================================================
-struct Vec3 {
-    float x, y, z;
+struct Plane {
+    Vec3 normal;
+    float distance;
     
-    Vec3(float x = 0, float y = 0, float z = 0) : x(x), y(y), z(z) {}
+    Plane() : normal(0, 1, 0), distance(0) {}
     
-    Vec3 operator+(const Vec3& v) const { return {x + v.x, y + v.y, z + v.z}; }
-    Vec3 operator-(const Vec3& v) const { return {x - v.x, y - v.y, z - v.z}; }
-    Vec3 operator*(float s) const { return {x * s, y * s, z * s}; }
-    
-    Vec3& operator+=(const Vec3& v) { x += v.x; y += v.y; z += v.z; return *this; }
-    Vec3& operator-=(const Vec3& v) { x -= v.x; y -= v.y; z -= v.z; return *this; }
-    
-    friend Vec3 operator*(float s, const Vec3& v) { return {v.x * s, v.y * s, v.z * s}; }
-    
-    float length() const { return std::sqrt(x*x + y*y + z*z); }
-    Vec3 normalized() const { 
-        float len = length();
-        return len > 0 ? Vec3(x/len, y/len, z/len) : Vec3(0, 0, 0);
+    void set3Points(const Vec3& v1, const Vec3& v2, const Vec3& v3) {
+        Vec3 aux1 = v2 - v1;
+        Vec3 aux2 = v3 - v1;
+        normal = aux1.cross(aux2).normalized();
+        distance = -(normal.dot(v1));
     }
     
-    Vec3 cross(const Vec3& v) const {
-        return {y * v.z - z * v.y, z * v.x - x * v.z, x * v.y - y * v.x};
-    }
-    
-    float dot(const Vec3& v) const {
-        return x * v.x + y * v.y + z * v.z;
+    float distanceToPoint(const Vec3& point) const {
+        return normal.dot(point) + distance;
     }
 };
 
-// Координаты чанка (целочисленные)
-struct ChunkCoord {
-    int x, z;
-    
-    bool operator==(const ChunkCoord& other) const {
-        return x == other.x && z == other.z;
-    }
-    
-    bool operator<(const ChunkCoord& other) const {
-        if (x != other.x) return x < other.x;
-        return z < other.z;
-    }
-};
-
-// Хэш для unordered_map
-namespace std {
-    template<>
-    struct hash<ChunkCoord> {
-        size_t operator()(const ChunkCoord& c) const {
-            return hash<int>()(c.x) ^ (hash<int>()(c.z) << 1);
-        }
+class Frustum {
+private:
+    enum {
+        TOP = 0, BOTTOM, LEFT, RIGHT, NEARP, FARP
     };
-}
-
-enum LODLevel {
-    LOD_HIGH = 0,    // Близко: полная детализация
-    LOD_MEDIUM = 1,  // Средне: упрощённая модель
-    LOD_LOW = 2,     // Далеко: очень простая
-    LOD_CULLED = 3   // За пределами видимости
-};
-
-struct LODSettings {
-    float highDistance = 30.0f;
-    float mediumDistance = 60.0f;
-    float lowDistance = 100.0f;
-    float cullDistance = 150.0f;
+    
+    Plane planes[6];
+    Vec3 ntl, ntr, nbl, nbr; // near top/bottom left/right
+    Vec3 ftl, ftr, fbl, fbr; // far top/bottom left/right
+    float nearD, farD, ratio, angle, tang;
+    float nw, nh, fw, fh;
+    
+public:
+    void updateFrustum(const Vec3& camPos, const Vec3& camForward, 
+                       const Vec3& camUp, float fov, float aspectRatio, 
+                       float nearDist, float farDist) {
+        
+        nearD = nearDist;
+        farD = farDist;
+        ratio = aspectRatio;
+        angle = fov * 0.5f;
+        tang = tan(angle * M_PI / 180.0f);
+        
+        nh = nearD * tang;
+        nw = nh * ratio;
+        fh = farD * tang;
+        fw = fh * ratio;
+        
+        Vec3 right = camForward.cross(camUp).normalized();
+        Vec3 nc = camPos + camForward * nearD;
+        Vec3 fc = camPos + camForward * farD;
+        
+        // Near plane corners
+        ntl = nc + camUp * nh - right * nw;
+        ntr = nc + camUp * nh + right * nw;
+        nbl = nc - camUp * nh - right * nw;
+        nbr = nc - camUp * nh + right * nw;
+        
+        // Far plane corners
+        ftl = fc + camUp * fh - right * fw;
+        ftr = fc + camUp * fh + right * fw;
+        fbl = fc - camUp * fh - right * fw;
+        fbr = fc - camUp * fh + right * fw;
+        
+        // Compute planes
+        planes[TOP].set3Points(ntr, ntl, ftl);
+        planes[BOTTOM].set3Points(nbl, nbr, fbr);
+        planes[LEFT].set3Points(ntl, nbl, fbl);
+        planes[RIGHT].set3Points(nbr, ntr, fbr);
+        planes[NEARP].set3Points(ntl, ntr, nbr);
+        planes[FARP].set3Points(ftr, ftl, fbl);
+    }
+    
+    bool sphereInFrustum(const Vec3& center, float radius) const {
+        for (int i = 0; i < 6; i++) {
+            if (planes[i].distanceToPoint(center) < -radius) {
+                return false;
+            }
+        }
+        return true;
+    }
+    
+    bool boxInFrustum(const Vec3& min, const Vec3& max) const {
+        for (int i = 0; i < 6; i++) {
+            Vec3 pVertex(min.x, min.y, min.z);
+            
+            if (planes[i].normal.x >= 0) pVertex.x = max.x;
+            if (planes[i].normal.y >= 0) pVertex.y = max.y;
+            if (planes[i].normal.z >= 0) pVertex.z = max.z;
+            
+            if (planes[i].distanceToPoint(pVertex) < 0) {
+                return false;
+            }
+        }
+        return true;
+    }
 };
 
 // ============================================================================
@@ -341,16 +802,7 @@ public:
     int getCachedCityCount() const { return cityCache.size(); }
 };
 
-// ============================================================================
-// СИСТЕМА БИОМОВ
-// ============================================================================
-enum BiomeType {
-    CITY_CENTER,      // 0-100м: плотная застройка
-    CITY_OUTSKIRTS,   // 100-200м: редкие здания
-    TRANSITION,       // 200-250м: смешанная зона
-    FOREST_EDGE,      // 250-350м: редкий лес
-    DEEP_FOREST       // 350+м: густой лес
-};
+
 
 // ============================================================================
 // СИСТЕМА ПОГОДЫ
@@ -855,6 +1307,7 @@ struct Tree {
         glPopMatrix();
     }
 };
+
 // ============================================================================
 // ПТИЦЫ
 // ============================================================================
@@ -874,494 +1327,653 @@ enum BirdLocation {
     ON_ROOF_EDGE
 };
 
-struct Bird {
+// ============================================================================
+// 🏗️ ECS: БАЗОВЫЕ КОМПОНЕНТЫ
+// ============================================================================
+
+// ID сущности (уникальный идентификатор)
+using EntityID = uint32_t;
+
+// Компонент трансформации (позиция, поворот)
+struct TransformComponent {
     Vec3 position;
-    Vec3 targetPosition;
-    Vec3 targetFlyPosition;
+    Vec3 rotation;
+    Vec3 scale;
+    
+    TransformComponent(const Vec3& pos = Vec3(0,0,0))
+        : position(pos), rotation(0,0,0), scale(1,1,1) {}
+};
+
+// Компонент физики (скорость, ускорение)
+struct PhysicsComponent {
     Vec3 velocity;
+    Vec3 acceleration;
+    float mass;
+    float drag; // Сопротивление воздуха
+    bool onGround;
     
-    // ← ДОБАВЬ ДЛЯ ПЛАВНОСТИ:
-    Vec3 currentDirection;      // Текущее направление взгляда
-    Vec3 targetDirection;       // Целевое направление
-    float directionSmoothness;  // Скорость поворота (0.1 = медленно, 1.0 = мгновенно)
-    
+    PhysicsComponent(float m = 1.0f) 
+        : velocity(0,0,0), acceleration(0,0,0), 
+          mass(m), drag(0.98f), onGround(false) {}
+};
+
+// Компонент поведения птицы
+struct BirdBehaviorComponent {
     BirdState state;
-    BirdState previousState;    // ← ДОБАВЬ (для плавных переходов)
-    float stateTransition;      // ← ДОБАВЬ (0-1, прогресс перехода)
-    
+    BirdState previousState;
     BirdLocation location;
-    float wingPhase;
+    
     float stateTimer;
+    float stateTransition;
+    
+    Vec3 targetPosition;
+    Vec3 currentDirection;
+    Vec3 targetDirection;
+    float directionSmoothness;
+    
+    float walkSpeed;
+    float wingPhase;
     float walkTimer;
-    float headTurnAngle;        // ← ДОБАВЬ (угол поворота головы)
-    float targetHeadAngle;      // ← ДОБАВЬ
-    float peckPhase;            // ← ДОБАВЬ (анимация клевания)
+    float headTurnAngle;
+    float targetHeadAngle;
+    float peckPhase;
     
     float size;
-    float walkSpeed;
     bool lookingAtMe;
     Vec3 buildingBounds;
+    Vec3 buildingCenter;
+
+    BirdBehaviorComponent() 
+        : state(SITTING), previousState(SITTING), location(ON_GROUND),
+          stateTimer(0), stateTransition(1.0f),
+          currentDirection(1,0,0), targetDirection(1,0,0),
+          directionSmoothness(0.08f), walkSpeed(1.0f),
+          wingPhase(0), walkTimer(0), headTurnAngle(0),
+          targetHeadAngle(0), peckPhase(0), size(0.25f),
+          lookingAtMe(false), buildingBounds(0,0,0), buildingCenter(0,0,0) {}
+};
+
+// Компонент рендеринга (визуальные параметры)
+struct RenderComponent {
+    Vec3 color;
+    float alpha;
+    bool visible;
     
-    Bird(const Vec3& pos, BirdLocation loc = ON_GROUND, const Vec3& bounds = Vec3(0,0,0)) 
-        : position(pos),
-          targetPosition(pos),
-          targetFlyPosition(pos + Vec3(
-              (rand() % 100 - 50) * 2.0f, 
-              50.0f + (rand() % 30), 
-              (rand() % 100 - 50) * 2.0f)),
-          velocity(0, 0, 0),
-          currentDirection(1, 0, 0),        // ← ДОБАВЬ
-          targetDirection(1, 0, 0),         // ← ДОБАВЬ
-          directionSmoothness(0.08f),       // ← ДОБАВЬ (медленные повороты)
-          state(SITTING),
-          previousState(SITTING),           // ← ДОБАВЬ
-          stateTransition(1.0f),            // ← ДОБАВЬ
-          location(loc),
-          wingPhase(rand() % 314 / 100.0f),
-          stateTimer(0),
-          walkTimer(0),
-          headTurnAngle(0),                 // ← ДОБАВЬ
-          targetHeadAngle(0),               // ← ДОБАВЬ
-          peckPhase(0),                     // ← ДОБАВЬ
-          size(0.25f + (rand() % 15) / 100.0f),
-          walkSpeed(1.0f + (rand() % 50) / 100.0f),
-          lookingAtMe(false),
-          buildingBounds(bounds) {
-        
-        // Случайное начальное направление
-        float angle = (rand() % 628) / 100.0f;
-        currentDirection = Vec3(cos(angle), 0, sin(angle));
-        targetDirection = currentDirection;
-        
-        // Птицы на земле сразу начинают ходить или клевать
-        if (location == ON_GROUND) {
-            if (rand() % 2 == 0) {
-                state = WALKING;
-                pickNewWalkTarget();
-            } else {
-                state = PECKING;
-                stateTimer = 0;
-            }
+    RenderComponent() : color(0.3f, 0.28f, 0.26f), alpha(1.0f), visible(true) {}
+};
+
+// ============================================================================
+// 🏗️ ECS: СИСТЕМА УПРАВЛЕНИЯ СУЩНОСТЯМИ
+// ============================================================================
+class EntityManager {
+private:
+    EntityID nextID;
+    std::unordered_map<EntityID, TransformComponent> transforms;
+    std::unordered_map<EntityID, PhysicsComponent> physics;
+    std::unordered_map<EntityID, BirdBehaviorComponent> birdBehaviors;
+    std::unordered_map<EntityID, RenderComponent> renders;
+    
+public:
+    EntityManager() : nextID(1) {}
+    
+    EntityID createEntity() {
+        return nextID++;
+    }
+    
+    void destroyEntity(EntityID id) {
+        transforms.erase(id);
+        physics.erase(id);
+        birdBehaviors.erase(id);
+        renders.erase(id);
+    }
+    
+    // Добавление компонентов
+    void addTransform(EntityID id, const TransformComponent& comp) {
+        transforms[id] = comp;
+    }
+    
+    void addPhysics(EntityID id, const PhysicsComponent& comp) {
+        physics[id] = comp;
+    }
+    
+    void addBirdBehavior(EntityID id, const BirdBehaviorComponent& comp) {
+        birdBehaviors[id] = comp;
+    }
+    
+    void addRender(EntityID id, const RenderComponent& comp) {
+        renders[id] = comp;
+    }
+    
+    // Получение компонентов
+    TransformComponent* getTransform(EntityID id) {
+        auto it = transforms.find(id);
+        return it != transforms.end() ? &it->second : nullptr;
+    }
+    
+    PhysicsComponent* getPhysics(EntityID id) {
+        auto it = physics.find(id);
+        return it != physics.end() ? &it->second : nullptr;
+    }
+    
+    BirdBehaviorComponent* getBirdBehavior(EntityID id) {
+        auto it = birdBehaviors.find(id);
+        return it != birdBehaviors.end() ? &it->second : nullptr;
+    }
+    
+    RenderComponent* getRender(EntityID id) {
+        auto it = renders.find(id);
+        return it != renders.end() ? &it->second : nullptr;
+    }
+    
+    // Получение всех птиц
+    std::vector<EntityID> getAllBirds() {
+        std::vector<EntityID> birds;
+        for (const auto& [id, _] : birdBehaviors) {
+            birds.push_back(id);
         }
+        return birds;
     }
+    
+    int getBirdCount() const {
+        return birdBehaviors.size();
+    }
+};
 
-    void pickNewWalkTarget() {
-    if (location == ON_GROUND) {
-        // Случайная точка в радиусе 3-10 метров
-        float angle = (rand() % 628) / 100.0f;
-        float dist = 3.0f + (rand() % 700) / 100.0f;
-        targetPosition = Vec3(
-            position.x + cos(angle) * dist,
-            0.0f,
-            position.z + sin(angle) * dist
-        );
-    } else if (location == ON_ROOF_CENTER || location == ON_ROOF_EDGE) {
-        targetPosition = Vec3(
-            position.x + (rand() % 100 - 50) / 50.0f * buildingBounds.x,
-            position.y,
-            position.z + (rand() % 100 - 50) / 50.0f * buildingBounds.z
-        );
-    }
+// ============================================================================
+// 🏗️ ECS: СИСТЕМА ОБНОВЛЕНИЯ ПТИЦ
+// ============================================================================
+class BirdUpdateSystem {
+private:
+    EntityManager& entityManager;
     
-    // Устанавливаем целевое направление
-    Vec3 toTarget = targetPosition - position;
-    toTarget.y = 0;
-    if (toTarget.length() > 0.1f) {
-        targetDirection = toTarget.normalized();
-    }
-}
-
-// ← ДОБАВЬ НОВЫЙ МЕТОД:
-void changeState(BirdState newState) {
-    if (state != newState) {
-        previousState = state;
-        state = newState;
-        stateTransition = 0.0f; // Начинаем переход
-        stateTimer = 0;
-    }
-}
-
-void scareBySnowball(const Vec3& snowballPos) {
-    if (state == FLYING_AWAY || state == TAKING_OFF) return;
-    
-    // Птица пугается!
-    changeState(ALERT);
-    
-    Vec3 awayDir = (position - snowballPos).normalized();
-    targetPosition = position + awayDir * 8.0f;
-    targetDirection = awayDir;
-    
-    std::cout << "😱 Bird scared by snowball!" << std::endl;
-}
-
-void hitBySnowball() {
-    // Прямое попадание - взлетаем!
-    changeState(TAKING_OFF);
-    std::cout << "🎯 Bird HIT! Taking off!" << std::endl;
-}
-    
-    void update(float dt, const Vec3& playerPos, const Vec3& playerForward) {
-    stateTimer += dt;
-    stateTransition = std::min(1.0f, stateTransition + dt * 3.0f); // Плавный переход за ~0.3 сек
-    
-    // Плавный поворот направления
-    if ((targetDirection - currentDirection).length() > 0.01f) {
-        Vec3 delta = targetDirection - currentDirection;
-        currentDirection += delta * directionSmoothness;
-        currentDirection = currentDirection.normalized();
-    }
-    
-    // Плавный поворот головы
-    headTurnAngle += (targetHeadAngle - headTurnAngle) * 0.15f;
-    
-    // Проверка расстояния до игрока
-    Vec3 toPlayer = position - playerPos;
-    float dist = toPlayer.length();
-    
-    // Проверка взгляда игрока
-    lookingAtMe = false;
-    if (dist < 40.0f && dist > 0.1f) {
-        Vec3 dirToPlayer = toPlayer.normalized();
-        float dotProduct = dirToPlayer.dot(playerForward);
+    void pickNewWalkTarget(EntityID birdID) {
+        auto* transform = entityManager.getTransform(birdID);
+        auto* behavior = entityManager.getBirdBehavior(birdID);
+        if (!transform || !behavior) return;
         
-        if (dotProduct > 0.94f && dist < 25.0f) {
-            lookingAtMe = true;
-            if (state == SITTING || state == WALKING || state == PECKING || state == HEAD_TURN) {
-                changeState(ALERT);
-            }
-        }
-    }
-    
-    // Реакция на близость игрока
-    if (state != TAKING_OFF && state != FLYING_AWAY) {
-        if (dist < 2.5f) {
-            // Слишком близко - ВЗЛЕТАЕМ!
-            changeState(TAKING_OFF);
-        } else if (dist < 6.0f && location == ON_GROUND && state != ALERT) {
-            // Близко - тревога
-            changeState(ALERT);
-            Vec3 awayDir = (position - playerPos).normalized();
-            targetPosition = position + awayDir * 5.0f;
-            targetPosition.y = 0;
-            targetDirection = awayDir;
-        }
-    }
-    
-    // Логика поведения по состояниям
-    switch(state) {
-        case SITTING: {
-            wingPhase += dt * 0.3f;
+        if (behavior->location == ON_GROUND) {
+            // Предпочитаем направление взгляда (±60° конус)
+            float currentAngle = atan2(behavior->currentDirection.z, behavior->currentDirection.x);
+            float angleVariation = ((rand() % 120) - 60) * M_PI / 180.0f;
+            float angle = currentAngle + angleVariation;
             
-            // Иногда вертим головой
-            if (stateTimer > 1.5f && (rand() % 100) < 15) {
-                changeState(HEAD_TURN);
-                targetHeadAngle = ((rand() % 100) - 50) * 1.5f; // -75 до +75 градусов
-            }
-            // Иногда начинаем клевать (только на земле)
-            else if (location == ON_GROUND && stateTimer > 2.0f && (rand() % 100) < 20) {
-                changeState(PECKING);
-            }
-            // Иногда начинаем ходить
-            else if (location == ON_GROUND && stateTimer > 3.0f && (rand() % 100) < 25) {
-                changeState(WALKING);
-                pickNewWalkTarget();
-            }
-            break;
+            float dist = 3.0f + (rand() % 500) / 100.0f;
+            
+            behavior->targetPosition = Vec3(
+                transform->position.x + cos(angle) * dist,
+                0.0f,
+                transform->position.z + sin(angle) * dist
+            );
+            
+        } else if (behavior->location == ON_ROOF_CENTER || behavior->location == ON_ROOF_EDGE) {
+            float currentAngle = atan2(behavior->currentDirection.z, behavior->currentDirection.x);
+            float angleVariation = ((rand() % 90) - 45) * M_PI / 180.0f;
+            float angle = currentAngle + angleVariation;
+            
+            float dist = 1.0f + (rand() % 200) / 100.0f;
+            
+            Vec3 offset(cos(angle) * dist, 0, sin(angle) * dist);
+            behavior->targetPosition = transform->position + offset;
+            
+            // Ограничиваем границами крыши
+            behavior->targetPosition.x = std::max(behavior->buildingCenter.x - behavior->buildingBounds.x, 
+            //                                     ^^^^^^^^^^^^^^^^^^^^^^^^^ ЗАМЕНИ ТУТ
+                                       std::min(behavior->buildingCenter.x + behavior->buildingBounds.x, 
+                                       //       ^^^^^^^^^^^^^^^^^^^^^^^^^ И ТУТ
+                                               behavior->targetPosition.x));
+            behavior->targetPosition.z = std::max(behavior->buildingCenter.z - behavior->buildingBounds.z, 
+            //                                     ^^^^^^^^^^^^^^^^^^^^^^^^^ И ТУТ
+                                       std::min(behavior->buildingCenter.z + behavior->buildingBounds.z, 
+                                       //       ^^^^^^^^^^^^^^^^^^^^^^^^^ И ТУТ
+                                               behavior->targetPosition.z));
+            behavior->targetPosition.y = behavior->buildingCenter.y;
+            //                           ^^^^^^^^^^^^^^^^^^^^^^^^^ И ТУТ
         }
         
-        case PECKING: {
-            // Анимация клевания
-            peckPhase += dt * 6.0f;
-            wingPhase = sin(peckPhase * 0.5f) * 0.2f; // Лёгкое покачивание
+        Vec3 toTarget = behavior->targetPosition - transform->position;
+        toTarget.y = 0;
+        if (toTarget.length() > 0.1f) {
+            behavior->targetDirection = toTarget.normalized();
+        }
+    }
+    
+    void changeState(EntityID birdID, BirdState newState) {
+        auto* behavior = entityManager.getBirdBehavior(birdID);
+        if (!behavior) return;
+        
+        if (behavior->state != newState) {
+            behavior->previousState = behavior->state;
+            behavior->state = newState;
+            behavior->stateTransition = 0.0f;
+            behavior->stateTimer = 0;
+        }
+    }
+    
+    void updateState(EntityID birdID, float dt, const Vec3& playerPos, const Vec3& playerForward) {
+        auto* transform = entityManager.getTransform(birdID);
+        auto* physics = entityManager.getPhysics(birdID);
+        auto* behavior = entityManager.getBirdBehavior(birdID);
+        
+        if (!transform || !physics || !behavior) return;
+        
+        behavior->stateTimer += dt;
+        behavior->stateTransition = std::min(1.0f, behavior->stateTransition + dt * 3.0f);
+        
+        // Плавный поворот направления
+        if ((behavior->targetDirection - behavior->currentDirection).length() > 0.01f) {
+            Vec3 delta = behavior->targetDirection - behavior->currentDirection;
+            behavior->currentDirection += delta * behavior->directionSmoothness;
+            behavior->currentDirection = behavior->currentDirection.normalized();
+        }
+        
+        // Плавный поворот головы
+        behavior->headTurnAngle += (behavior->targetHeadAngle - behavior->headTurnAngle) * 0.15f;
+        
+        // Проверка расстояния до игрока
+        Vec3 toPlayer = transform->position - playerPos;
+        float dist = toPlayer.length();
+        
+        // Проверка взгляда игрока
+        behavior->lookingAtMe = false;
+        if (dist < 40.0f && dist > 0.1f) {
+            Vec3 dirToPlayer = toPlayer.normalized();
+            float dotProduct = dirToPlayer.dot(playerForward);
             
-            // Заканчиваем клевать через 2-4 секунды
-            if (stateTimer > 2.0f + (rand() % 200) / 100.0f) {
-                if (rand() % 2 == 0) {
-                    changeState(SITTING);
-                } else {
-                    changeState(WALKING);
-                    pickNewWalkTarget();
+            if (dotProduct > 0.94f && dist < 25.0f) {
+                behavior->lookingAtMe = true;
+                if (behavior->state == SITTING || behavior->state == WALKING || 
+                    behavior->state == PECKING || behavior->state == HEAD_TURN) {
+                    changeState(birdID, ALERT);
                 }
             }
-            break;
         }
         
-        case HEAD_TURN: {
-            wingPhase += dt * 0.5f;
-            
-            // Закончили вертеть головой
-            if (stateTimer > 0.8f) {
-                targetHeadAngle = 0;
-                if (rand() % 2 == 0) {
-                    changeState(SITTING);
-                } else {
-                    changeState(WALKING);
-                    pickNewWalkTarget();
+        // Реакция на близость игрока
+        if (behavior->state != TAKING_OFF && behavior->state != FLYING_AWAY) {
+            if (dist < 2.5f) {
+                changeState(birdID, TAKING_OFF);
+            } else if (dist < 6.0f && behavior->location == ON_GROUND && behavior->state != ALERT) {
+                changeState(birdID, ALERT);
+                Vec3 awayDir = (transform->position - playerPos).normalized();
+                behavior->targetPosition = transform->position + awayDir * 5.0f;
+                behavior->targetPosition.y = 0;
+                behavior->targetDirection = awayDir;
+            }
+        }
+        
+        // Логика по состояниям
+        switch(behavior->state) {
+            case SITTING:
+                behavior->wingPhase += dt * 0.3f;
+                
+                if (behavior->stateTimer > 1.5f && (rand() % 100) < 15) {
+                    changeState(birdID, HEAD_TURN);
+                    behavior->targetHeadAngle = ((rand() % 100) - 50) * 1.5f;
                 }
-            }
-            break;
-        }
-        
-        case WALKING: {
-            // Анимация ходьбы
-            walkTimer += dt * 8.0f;
-            wingPhase = sin(walkTimer) * 0.3f;
-            
-            // Движение к цели
-            Vec3 toTarget = targetPosition - position;
-            toTarget.y = 0;
-            float distToTarget = toTarget.length();
-            
-            if (distToTarget > 0.3f) {
-                // Плавный поворот к цели
-                targetDirection = toTarget.normalized();
-                
-                // Движение вперёд
-                position += currentDirection * walkSpeed * dt;
-                position.y = (location == ON_GROUND) ? 0 : position.y;
-                
-                velocity = currentDirection * walkSpeed;
-            } else {
-                // Дошли до цели
-                velocity = Vec3(0, 0, 0);
-                
-                // Решаем что делать дальше
-                int action = rand() % 3;
-                if (action == 0) {
-                    changeState(SITTING);
-                } else if (action == 1 && location == ON_GROUND) {
-                    changeState(PECKING);
-                } else {
-                    changeState(HEAD_TURN);
-                    targetHeadAngle = ((rand() % 100) - 50) * 1.5f;
+                else if (behavior->location == ON_GROUND && behavior->stateTimer > 2.0f && (rand() % 100) < 20) {
+                    changeState(birdID, PECKING);
                 }
-            }
-            
-            // Иногда останавливаемся
-            if (stateTimer > 4.0f && (rand() % 100) < 10) {
-                changeState(SITTING);
-            }
-            break;
-        }
-        
-        case ALERT: {
-            wingPhase += dt * 2.0f;
-            targetHeadAngle = sin(stateTimer * 8.0f) * 30.0f; // Быстро вертит головой
-            
-            // Если на земле - убегаем
-            if (location == ON_GROUND) {
-                Vec3 toTarget = targetPosition - position;
+                else if (behavior->location == ON_GROUND && behavior->stateTimer > 3.0f && (rand() % 100) < 25) {
+                    changeState(birdID, WALKING);
+                    pickNewWalkTarget(birdID);
+                }
+                break;
+                
+            case PECKING:
+                behavior->peckPhase += dt * 6.0f;
+                behavior->wingPhase = sin(behavior->peckPhase * 0.5f) * 0.2f;
+                
+                if (behavior->stateTimer > 2.0f + (rand() % 200) / 100.0f) {
+                    if (rand() % 2 == 0) {
+                        changeState(birdID, SITTING);
+                    } else {
+                        changeState(birdID, WALKING);
+                        pickNewWalkTarget(birdID);
+                    }
+                }
+                break;
+                
+            case HEAD_TURN:
+                behavior->wingPhase += dt * 0.5f;
+                
+                if (behavior->stateTimer > 0.8f) {
+                    behavior->targetHeadAngle = 0;
+                    if (rand() % 2 == 0) {
+                        changeState(birdID, SITTING);
+                    } else {
+                        changeState(birdID, WALKING);
+                        pickNewWalkTarget(birdID);
+                    }
+                }
+                break;
+                
+            case WALKING: {
+                behavior->walkTimer += dt * 8.0f;
+                behavior->wingPhase = sin(behavior->walkTimer) * 0.3f;
+                
+                Vec3 toTarget = behavior->targetPosition - transform->position;
                 toTarget.y = 0;
                 float distToTarget = toTarget.length();
                 
                 if (distToTarget > 0.3f) {
-                    targetDirection = toTarget.normalized();
-                    position += currentDirection * walkSpeed * 2.0f * dt;
-                    position.y = 0;
-                    velocity = currentDirection * walkSpeed * 2.0f;
+                    behavior->targetDirection = toTarget.normalized();
+                    
+                    Vec3 newPos = transform->position + behavior->currentDirection * behavior->walkSpeed * dt;
+                    
+                    // Проверка границ крыши
+                    if (behavior->location == ON_ROOF_CENTER || behavior->location == ON_ROOF_EDGE) {
+                        float roofMinX = behavior->buildingCenter.x - behavior->buildingBounds.x;
+                        //               ^^^^^^^^^^^^^^^^^^^^^^^^^ ЗАМЕНИ ТУТ
+                        float roofMaxX = behavior->buildingCenter.x + behavior->buildingBounds.x;
+                        //               ^^^^^^^^^^^^^^^^^^^^^^^^^ И ТУТ
+                        float roofMinZ = behavior->buildingCenter.z - behavior->buildingBounds.z;
+                        //               ^^^^^^^^^^^^^^^^^^^^^^^^^ И ТУТ
+                        float roofMaxZ = behavior->buildingCenter.z + behavior->buildingBounds.z;
+                        //               ^^^^^^^^^^^^^^^^^^^^^^^^^ И ТУТ
+                        
+                        newPos.x = std::max(roofMinX, std::min(roofMaxX, newPos.x));
+                        newPos.z = std::max(roofMinZ, std::min(roofMaxZ, newPos.z));
+                        newPos.y = behavior->buildingCenter.y;
+                        //        ^^^^^^^^^^^^^^^^^^^^^^^^^ И ТУТ
+                    } else {
+                        newPos.y = 0;
+                    }
+                    
+                    transform->position = newPos;
+                    physics->velocity = behavior->currentDirection * behavior->walkSpeed;
+                } else {
+                    physics->velocity = Vec3(0, 0, 0);
+                    
+                    int action = rand() % 3;
+                    if (action == 0) {
+                        changeState(birdID, SITTING);
+                    } else if (action == 1 && behavior->location == ON_GROUND) {
+                        changeState(birdID, PECKING);
+                    } else {
+                        changeState(birdID, HEAD_TURN);
+                        behavior->targetHeadAngle = ((rand() % 100) - 50) * 1.5f;
+                    }
                 }
+                
+                if (behavior->stateTimer > 4.0f && (rand() % 100) < 10) {
+                    changeState(birdID, SITTING);
+                }
+                break;
             }
+                
+            case ALERT:
+                behavior->wingPhase += dt * 2.0f;
+                behavior->targetHeadAngle = sin(behavior->stateTimer * 8.0f) * 30.0f;
+                
+                if (behavior->location == ON_GROUND) {
+                    Vec3 toTarget = behavior->targetPosition - transform->position;
+                    toTarget.y = 0;
+                    float distToTarget = toTarget.length();
+                    
+                    if (distToTarget > 0.3f) {
+                        behavior->targetDirection = toTarget.normalized();
+                        transform->position += behavior->currentDirection * behavior->walkSpeed * 2.0f * dt;
+                        transform->position.y = 0;
+                        physics->velocity = behavior->currentDirection * behavior->walkSpeed * 2.0f;
+                    }
+                }
+                
+                if (dist > 10.0f && behavior->stateTimer > 1.5f) {
+                    behavior->targetHeadAngle = 0;
+                    changeState(birdID, (behavior->location == ON_GROUND) ? WALKING : SITTING);
+                    if (behavior->state == WALKING) pickNewWalkTarget(birdID);
+                }
+                break;
+                
+            case TAKING_OFF:
+                behavior->wingPhase += dt * 15.0f;
+                behavior->directionSmoothness = 0.3f;
+                
+                if (behavior->stateTimer < 0.4f) {
+                    float jumpForce = 10.0f * (1.0f - behavior->stateTimer / 0.4f);
+                    transform->position.y += jumpForce * dt;
+                } else {
+                    changeState(birdID, FLYING_AWAY);
+                    Vec3 awayDir = (transform->position - playerPos).normalized();
+                    physics->velocity = awayDir * 12.0f + Vec3(0, 5.0f, 0);
+                    behavior->targetDirection = awayDir;
+                }
+                break;
+                
+            case FLYING_AWAY:
+                behavior->wingPhase += dt * 10.0f;
+                behavior->directionSmoothness = 0.15f;
+                
+                Vec3 targetFlyPos = transform->position + Vec3(
+                    (rand() % 100 - 50) * 2.0f, 
+                    50.0f + (rand() % 30), 
+                    (rand() % 100 - 50) * 2.0f
+                );
+                
+                Vec3 toTarget = targetFlyPos - transform->position;
+                float distToTarget = toTarget.length();
+                
+                if (distToTarget > 1.0f) {
+                    behavior->targetDirection = toTarget.normalized();
+                    physics->velocity = behavior->currentDirection * 15.0f + Vec3(0, 3.0f, 0);
+                    transform->position += physics->velocity * dt;
+                } else {
+                    transform->position.y += 20.0f * dt;
+                }
+                break;
+        }
+    }
+    
+public:
+    BirdUpdateSystem(EntityManager& em) : entityManager(em) {}
+    
+    void update(float dt, const Vec3& playerPos, const Vec3& playerForward) {
+        auto birdIDs = entityManager.getAllBirds();
+        
+        for (EntityID id : birdIDs) {
+            updateState(id, dt, playerPos, playerForward);
+        }
+    }
+    
+    void scareBySnowball(EntityID birdID, const Vec3& snowballPos) {
+        auto* behavior = entityManager.getBirdBehavior(birdID);
+        auto* transform = entityManager.getTransform(birdID);
+        
+        if (!behavior || !transform) return;
+        if (behavior->state == FLYING_AWAY || behavior->state == TAKING_OFF) return;
+        
+        changeState(birdID, ALERT);
+        
+        Vec3 awayDir = (transform->position - snowballPos).normalized();
+        behavior->targetPosition = transform->position + awayDir * 8.0f;
+        behavior->targetDirection = awayDir;
+    }
+    
+    void hitBySnowball(EntityID birdID) {
+        changeState(birdID, TAKING_OFF);
+    }
+};
+
+// ============================================================================
+// 🏗️ ECS: СИСТЕМА РЕНДЕРИНГА ПТИЦ
+// ============================================================================
+class BirdRenderSystem {
+private:
+    EntityManager& entityManager;
+    
+    void renderBird(EntityID birdID) const {
+        auto* transform = entityManager.getTransform(birdID);
+        auto* behavior = entityManager.getBirdBehavior(birdID);
+        auto* render = entityManager.getRender(birdID);
+        auto* physics = entityManager.getPhysics(birdID);
+        
+        if (!transform || !behavior || !render) return;
+        if (!render->visible) return;
+        if (transform->position.y > 200.0f) return;
+        
+        glPushMatrix();
+        glTranslatef(transform->position.x, transform->position.y, transform->position.z);
+        
+        // Плавный поворот тела по направлению движения
+        if (behavior->currentDirection.length() > 0.1f) {
+            float angle = atan2(behavior->currentDirection.x, behavior->currentDirection.z) * 180.0f / M_PI;
+            glRotatef(-angle, 0, 1, 0);
             
-            // Если игрок отошёл - успокаиваемся
-            if (dist > 10.0f && stateTimer > 1.5f) {
-                targetHeadAngle = 0;
-                changeState((location == ON_GROUND) ? WALKING : SITTING);
-                if (state == WALKING) pickNewWalkTarget();
+            if (behavior->state == FLYING_AWAY || behavior->state == TAKING_OFF) {
+                Vec3 dir = physics->velocity.normalized();
+                float pitch = asin(std::max(-1.0f, std::min(1.0f, dir.y))) * 180.0f / M_PI;
+                glRotatef(pitch, 1, 0, 0);
             }
-            break;
         }
         
-        case TAKING_OFF: {
-            wingPhase += dt * 15.0f;
-            directionSmoothness = 0.3f; // Быстрее поворачиваем при взлёте
-            
-            if (stateTimer < 0.4f) {
-                // Прыжок вверх
-                float jumpForce = 10.0f * (1.0f - stateTimer / 0.4f);
-                position.y += jumpForce * dt;
-            } else {
-                changeState(FLYING_AWAY);
-                Vec3 awayDir = (position - playerPos).normalized();
-                velocity = awayDir * 12.0f + Vec3(0, 5.0f, 0);
-                targetDirection = awayDir;
-            }
-            break;
+        // Анимация ходьбы - покачивание тела
+        if (behavior->state == WALKING || behavior->state == ALERT) {
+            float bob = sin(behavior->walkTimer) * 0.05f;
+            glTranslatef(0, bob, 0);
         }
         
-        case FLYING_AWAY: {
-            wingPhase += dt * 10.0f;
-            directionSmoothness = 0.15f; // Плавные повороты в полёте
-            
-            Vec3 toTarget = targetFlyPosition - position;
-            float distToTarget = toTarget.length();
-            
-            if (distToTarget > 1.0f) {
-                targetDirection = toTarget.normalized();
-                velocity = currentDirection * 15.0f + Vec3(0, 3.0f, 0);
-                position += velocity * dt;
-            } else {
-                position.y += 20.0f * dt; // Улетает вверх
-            }
-            break;
+        // Анимация клевания - наклон вперёд
+        if (behavior->state == PECKING) {
+            float peck = sin(behavior->peckPhase) * 30.0f;
+            glRotatef(peck, 1, 0, 0);
         }
-    }
-}
-    
-    void render() const {
-    if (position.y > 200.0f) return;
-    
-    glPushMatrix();
-    glTranslatef(position.x, position.y, position.z);
-    
-    // Плавный поворот тела по направлению движения
-    if (currentDirection.length() > 0.1f) {
-        float angle = atan2(currentDirection.x, currentDirection.z) * 180.0f / M_PI;
-        glRotatef(-angle, 0, 1, 0);
         
-        if (state == FLYING_AWAY || state == TAKING_OFF) {
-            Vec3 dir = velocity.normalized();
-            float pitch = asin(std::max(-1.0f, std::min(1.0f, dir.y))) * 180.0f / M_PI;
-            glRotatef(pitch, 1, 0, 0);
+        // Цвет в зависимости от состояния
+        if (behavior->state == ALERT || behavior->state == TAKING_OFF) {
+            glColor3f(0.45f, 0.35f, 0.25f);
+        } else {
+            glColor3f(render->color.x, render->color.y, render->color.z);
         }
-    }
-    
-    // Анимация ходьбы - покачивание тела
-    if (state == WALKING || state == ALERT) {
-        float bob = sin(walkTimer) * 0.05f;
-        glTranslatef(0, bob, 0);
-    }
-    
-    // Анимация клевания - наклон вперёд
-    if (state == PECKING) {
-        float peck = sin(peckPhase) * 30.0f; // 0-30 градусов
-        glRotatef(peck, 1, 0, 0);
-    }
-    
-    // Цвет в зависимости от состояния
-    if (state == ALERT || state == TAKING_OFF) {
-        glColor3f(0.45f, 0.35f, 0.25f); // Коричневый - встревожена
-    } else {
-        glColor3f(0.3f, 0.28f, 0.26f); // Серо-коричневый - спокойная
-    }
-    
-    // Переход между состояниями (пульсация)
-    if (stateTransition < 1.0f) {
-        float pulse = 1.0f + (1.0f - stateTransition) * 0.2f;
-        glScalef(pulse, pulse, pulse);
-    }
-    
-    // Тело
-    glPushMatrix();
-    glScalef(size, size * 0.7f, size * 1.5f);
-    glutSolidSphere(1.0f, 8, 6);
-    glPopMatrix();
-    
-    // Голова с поворотом
-    glPushMatrix();
-    glTranslatef(0, size * 0.3f, size * 0.8f);
-    
-    // Поворот головы
-    glRotatef(headTurnAngle, 0, 1, 0);
-    
-    // Клюв вниз при клевании
-    if (state == PECKING) {
-        glRotatef(sin(peckPhase) * 15.0f, 1, 0, 0);
-    }
-    
-    glScalef(size * 0.6f, size * 0.6f, size * 0.6f);
-    glutSolidSphere(1.0f, 6, 5);
-    
-    // Клюв
-    glColor3f(0.8f, 0.5f, 0.2f);
-    glPushMatrix();
-    glTranslatef(0, 0, 1.2f);
-    glScalef(0.3f, 0.3f, 0.6f);
-    glutSolidCone(0.5, 1.0, 4, 2);
-    glPopMatrix();
-    
-    // Глаза
-    glColor3f(0.05f, 0.05f, 0.05f);
-    glPushMatrix();
-    glTranslatef(0.4f, 0.2f, 0.6f);
-    glutSolidSphere(0.15f, 4, 4);
-    glPopMatrix();
-    glPushMatrix();
-    glTranslatef(-0.4f, 0.2f, 0.6f);
-    glutSolidSphere(0.15f, 4, 4);
-    glPopMatrix();
-    
-    glPopMatrix(); // Конец головы
-    
-    // Восстанавливаем цвет для крыльев
-    if (state == ALERT || state == TAKING_OFF) {
-        glColor3f(0.45f, 0.35f, 0.25f);
-    } else {
-        glColor3f(0.3f, 0.28f, 0.26f);
-    }
-    
-    // Крылья с улучшенной анимацией
-    float wingAngle = 0;
-    if (state == SITTING || state == PECKING || state == HEAD_TURN) {
-        wingAngle = sin(wingPhase) * 8.0f; // Почти сложены
-    } else if (state == WALKING || state == ALERT) {
-        wingAngle = sin(wingPhase) * 15.0f; // Слегка раскрыты
-    } else {
-        wingAngle = sin(wingPhase) * 60.0f; // Активные взмахи
-    }
-    
-    // Левое крыло
-    glPushMatrix();
-    glTranslatef(-size * 0.4f, 0, 0);
-    glRotatef(20 + wingAngle, 0, 0, 1);
-    glScalef(size * 1.8f, size * 0.1f, size * 1.0f);
-    glutSolidCube(1.0f);
-    glPopMatrix();
-    
-    // Правое крыло
-    glPushMatrix();
-    glTranslatef(size * 0.4f, 0, 0);
-    glRotatef(-20 - wingAngle, 0, 0, 1);
-    glScalef(size * 1.8f, size * 0.1f, size * 1.0f);
-    glutSolidCube(1.0f);
-    glPopMatrix();
-    
-    // Хвост
-    glPushMatrix();
-    glTranslatef(0, -size * 0.2f, -size * 1.0f);
-    glRotatef(-30, 1, 0, 0);
-    glScalef(size * 0.8f, size * 0.1f, size * 0.8f);
-    glutSolidCube(1.0f);
-    glPopMatrix();
-    
-    // Ноги (только если не летит)
-    if (state != FLYING_AWAY && state != TAKING_OFF) {
+        
+        // Переход между состояниями (пульсация)
+        if (behavior->stateTransition < 1.0f) {
+            float pulse = 1.0f + (1.0f - behavior->stateTransition) * 0.2f;
+            glScalef(pulse, pulse, pulse);
+        }
+        
+        // ТЕЛО
+        glPushMatrix();
+        glScalef(behavior->size, behavior->size * 0.7f, behavior->size * 1.5f);
+        glutSolidSphere(1.0f, 8, 6);
+        glPopMatrix();
+        
+        // ГОЛОВА с поворотом
+        glPushMatrix();
+        glTranslatef(0, behavior->size * 0.3f, behavior->size * 0.8f);
+        glRotatef(behavior->headTurnAngle, 0, 1, 0);
+        
+        if (behavior->state == PECKING) {
+            glRotatef(sin(behavior->peckPhase) * 15.0f, 1, 0, 0);
+        }
+        
+        glScalef(behavior->size * 0.6f, behavior->size * 0.6f, behavior->size * 0.6f);
+        glutSolidSphere(1.0f, 6, 5);
+        
+        // КЛЮВ
         glColor3f(0.8f, 0.5f, 0.2f);
+        glPushMatrix();
+        glTranslatef(0, 0, 1.2f);
+        glScalef(0.3f, 0.3f, 0.6f);
+        glutSolidCone(0.5, 1.0, 4, 2);
+        glPopMatrix();
         
-        float legOffset = 0;
-        if (state == WALKING || state == ALERT) {
-            legOffset = sin(walkTimer) * 0.1f;
+        // ГЛАЗА
+        glColor3f(0.05f, 0.05f, 0.05f);
+        glPushMatrix();
+        glTranslatef(0.4f, 0.2f, 0.6f);
+        glutSolidSphere(0.15f, 4, 4);
+        glPopMatrix();
+        glPushMatrix();
+        glTranslatef(-0.4f, 0.2f, 0.6f);
+        glutSolidSphere(0.15f, 4, 4);
+        glPopMatrix();
+        
+        glPopMatrix(); // Конец головы
+        
+        // Восстанавливаем цвет для крыльев
+        if (behavior->state == ALERT || behavior->state == TAKING_OFF) {
+            glColor3f(0.45f, 0.35f, 0.25f);
+        } else {
+            glColor3f(render->color.x, render->color.y, render->color.z);
         }
         
-        // Левая нога
+        // КРЫЛЬЯ с улучшенной анимацией
+        float wingAngle = 0;
+        if (behavior->state == SITTING || behavior->state == PECKING || behavior->state == HEAD_TURN) {
+            wingAngle = sin(behavior->wingPhase) * 8.0f;
+        } else if (behavior->state == WALKING || behavior->state == ALERT) {
+            wingAngle = sin(behavior->wingPhase) * 15.0f;
+        } else {
+            wingAngle = sin(behavior->wingPhase) * 60.0f;
+        }
+        
+        // Левое крыло
         glPushMatrix();
-        glTranslatef(-size * 0.2f, -size * 0.5f - legOffset, 0);
-        glScalef(size * 0.1f, size * 0.4f, size * 0.1f);
+        glTranslatef(-behavior->size * 0.4f, 0, 0);
+        glRotatef(20 + wingAngle, 0, 0, 1);
+        glScalef(behavior->size * 1.8f, behavior->size * 0.1f, behavior->size * 1.0f);
         glutSolidCube(1.0f);
         glPopMatrix();
         
-        // Правая нога
+        // Правое крыло
         glPushMatrix();
-        glTranslatef(size * 0.2f, -size * 0.5f + legOffset, 0);
-        glScalef(size * 0.1f, size * 0.4f, size * 0.1f);
+        glTranslatef(behavior->size * 0.4f, 0, 0);
+        glRotatef(-20 - wingAngle, 0, 0, 1);
+        glScalef(behavior->size * 1.8f, behavior->size * 0.1f, behavior->size * 1.0f);
         glutSolidCube(1.0f);
+        glPopMatrix();
+        
+        // ХВОСТ
+        glPushMatrix();
+        glTranslatef(0, -behavior->size * 0.2f, -behavior->size * 1.0f);
+        glRotatef(-30, 1, 0, 0);
+        glScalef(behavior->size * 0.8f, behavior->size * 0.1f, behavior->size * 0.8f);
+        glutSolidCube(1.0f);
+        glPopMatrix();
+        
+        // НОГИ (только если не летит)
+        if (behavior->state != FLYING_AWAY && behavior->state != TAKING_OFF) {
+            glColor3f(0.8f, 0.5f, 0.2f);
+            
+            float legOffset = 0;
+            if (behavior->state == WALKING || behavior->state == ALERT) {
+                legOffset = sin(behavior->walkTimer) * 0.1f;
+            }
+            
+            // Левая нога
+            glPushMatrix();
+            glTranslatef(-behavior->size * 0.2f, -behavior->size * 0.5f - legOffset, 0);
+            glScalef(behavior->size * 0.1f, behavior->size * 0.4f, behavior->size * 0.1f);
+            glutSolidCube(1.0f);
+            glPopMatrix();
+            
+            // Правая нога
+            glPushMatrix();
+            glTranslatef(behavior->size * 0.2f, -behavior->size * 0.5f + legOffset, 0);
+            glScalef(behavior->size * 0.1f, behavior->size * 0.4f, behavior->size * 0.1f);
+            glutSolidCube(1.0f);
+            glPopMatrix();
+        }
+        
         glPopMatrix();
     }
     
-    glPopMatrix();
-}
+public:
+    BirdRenderSystem(EntityManager& em) : entityManager(em) {}
     
-    bool shouldRemove() const {
-        return state == FLYING_AWAY && position.y > 100.0f;
+    void render(const Frustum& frustum) const {
+        auto birdIDs = entityManager.getAllBirds();
+        
+        glDisable(GL_LIGHTING);
+        
+        for (EntityID id : birdIDs) {
+            auto* transform = entityManager.getTransform(id);
+            if (transform && frustum.sphereInFrustum(transform->position, 5.0f)) {
+                renderBird(id);
+            }
+        }
+        
+        glEnable(GL_LIGHTING);
     }
 };
 
@@ -1564,36 +2176,13 @@ public:
         }
     }
     
-    // Проверка попаданий/близости к птицам
-    std::vector<std::pair<size_t, bool>> checkBirdInteractions(const std::vector<Bird>& birds) {
-        std::vector<std::pair<size_t, bool>> results; // (индекс птицы, попадание?)
-        
-        for (auto& sb : snowballs) {
-            if (!sb.active) continue;
-            
-            for (size_t i = 0; i < birds.size(); i++) {
-                float dist;
-                
-                // Проверка прямого попадания
-                if (sb.checkBirdHit(birds[i].position, dist)) {
-                    results.push_back({i, true}); // Попадание!
-                    sb.active = false; // Снежок разбивается
-                    std::cout << "🎯 HIT! Bird at distance " << dist << "m" << std::endl;
-                }
-                // Проверка пролёта рядом
-                else if (sb.checkBirdNearby(birds[i].position, dist)) {
-                    results.push_back({i, false}); // Пролетел рядом
-                }
-            }
-        }
-        
-        return results;
-    }
-    
     int getActiveCount() const {
         return std::count_if(snowballs.begin(), snowballs.end(),
             [](const Snowball& sb) { return sb.active; });
     }
+    const std::vector<Snowball>& getSnowballs() const {
+    return snowballs;
+}
 };
 
 // ============================================================================
@@ -1628,105 +2217,6 @@ struct AABB {
             std::max(min.y, std::min(point.y, max.y)),
             std::max(min.z, std::min(point.z, max.z))
         );
-    }
-};
-
-// ============================================================================
-// Frustum Culling
-// ============================================================================
-struct Plane {
-    Vec3 normal;
-    float distance;
-    
-    Plane() : normal(0, 1, 0), distance(0) {}
-    
-    void set3Points(const Vec3& v1, const Vec3& v2, const Vec3& v3) {
-        Vec3 aux1 = v2 - v1;
-        Vec3 aux2 = v3 - v1;
-        normal = aux1.cross(aux2).normalized();
-        distance = -(normal.dot(v1));
-    }
-    
-    float distanceToPoint(const Vec3& point) const {
-        return normal.dot(point) + distance;
-    }
-};
-
-class Frustum {
-private:
-    enum {
-        TOP = 0, BOTTOM, LEFT, RIGHT, NEARP, FARP
-    };
-    
-    Plane planes[6];
-    Vec3 ntl, ntr, nbl, nbr; // near top/bottom left/right
-    Vec3 ftl, ftr, fbl, fbr; // far top/bottom left/right
-    float nearD, farD, ratio, angle, tang;
-    float nw, nh, fw, fh;
-    
-public:
-    void updateFrustum(const Vec3& camPos, const Vec3& camForward, 
-                       const Vec3& camUp, float fov, float aspectRatio, 
-                       float nearDist, float farDist) {
-        
-        nearD = nearDist;
-        farD = farDist;
-        ratio = aspectRatio;
-        angle = fov * 0.5f;
-        tang = tan(angle * M_PI / 180.0f);
-        
-        nh = nearD * tang;
-        nw = nh * ratio;
-        fh = farD * tang;
-        fw = fh * ratio;
-        
-        Vec3 right = camForward.cross(camUp).normalized();
-        Vec3 nc = camPos + camForward * nearD;
-        Vec3 fc = camPos + camForward * farD;
-        
-        // Near plane corners
-        ntl = nc + camUp * nh - right * nw;
-        ntr = nc + camUp * nh + right * nw;
-        nbl = nc - camUp * nh - right * nw;
-        nbr = nc - camUp * nh + right * nw;
-        
-        // Far plane corners
-        ftl = fc + camUp * fh - right * fw;
-        ftr = fc + camUp * fh + right * fw;
-        fbl = fc - camUp * fh - right * fw;
-        fbr = fc - camUp * fh + right * fw;
-        
-        // Compute planes
-        planes[TOP].set3Points(ntr, ntl, ftl);
-        planes[BOTTOM].set3Points(nbl, nbr, fbr);
-        planes[LEFT].set3Points(ntl, nbl, fbl);
-        planes[RIGHT].set3Points(nbr, ntr, fbr);
-        planes[NEARP].set3Points(ntl, ntr, nbr);
-        planes[FARP].set3Points(ftr, ftl, fbl);
-    }
-    
-    bool sphereInFrustum(const Vec3& center, float radius) const {
-        for (int i = 0; i < 6; i++) {
-            if (planes[i].distanceToPoint(center) < -radius) {
-                return false;
-            }
-        }
-        return true;
-    }
-    
-    bool boxInFrustum(const Vec3& min, const Vec3& max) const {
-        for (int i = 0; i < 6; i++) {
-            Vec3 pVertex(min.x, min.y, min.z);
-            
-            if (planes[i].normal.x >= 0) pVertex.x = max.x;
-            if (planes[i].normal.y >= 0) pVertex.y = max.y;
-            if (planes[i].normal.z >= 0) pVertex.z = max.z;
-            
-            if (planes[i].distanceToPoint(pVertex) < 0) {
-                return false;
-            }
-        }
-        return true;
     }
 };
 // ============================================================================
@@ -2007,13 +2497,24 @@ private:
     float lifeTime;
     BiomeType biome;
     std::vector<SnowPile> snowPiles;
+    EntityManager* entityManagerPtr;
     
 public:
     Chunk(const ChunkCoord& c) 
-        : coord(c), generated(false), lifeTime(0.0f), biome(CITY_CENTER) {}
+        : coord(c), generated(false), lifeTime(0.0f), biome(CITY_CENTER), entityManagerPtr(nullptr) {}
 
-    void generate(const GameConfig& config, const VoronoiBiomeManager& biomeManager) {
+    void cleanupBirds() {
+    if (entityManagerPtr) {
+        for (EntityID birdID : birdEntities) {
+            entityManagerPtr->destroyEntity(birdID);
+        }
+        birdEntities.clear();
+    }
+}
+
+    void generate(const GameConfig& config, const VoronoiBiomeManager& biomeManager, EntityManager& entityManager) {
     if (generated) return;
+    entityManagerPtr = &entityManager; // ← ДОБАВЬ ЭТУ СТРОКУ
     
     // VORONOI: используем seed БЛИЖАЙШЕГО города!
     Vec3 chunkCenter(
@@ -2058,7 +2559,7 @@ public:
             break;
     }
 
-    generateBirds(rng, posDist, chunkWorldX, chunkWorldZ, config);
+    generateBirds(rng, posDist, chunkWorldX, chunkWorldZ, config, entityManager);
 
     generateSnowPiles(rng, posDist, chunkWorldX, chunkWorldZ);
 
@@ -2311,12 +2812,13 @@ void renderLightBeam(const WindowLight& w, float alpha, const Vec3& cameraPos) c
         }
     }
 
-    std::vector<Bird> birds;
+    std::vector<EntityID> birdEntities; // ECS птицы
     
     void generateBirds(std::mt19937& rng,
                   std::uniform_real_distribution<float>& posDist,
                   float chunkWorldX, float chunkWorldZ,
-                  const GameConfig& config) {
+                  const GameConfig& config,
+                  EntityManager& entityManager) { // ← ДОБАВИЛИ ПАРАМЕТР
     
     // Птицы только в городских биомах
     if (biome == DEEP_FOREST || biome == FOREST_EDGE) return;
@@ -2356,7 +2858,45 @@ void renderLightBeam(const WindowLight& w, float alpha, const Vec3& cameraPos) c
         }
         
         if (!insideBuilding) {
-            birds.emplace_back(groundPos, ON_GROUND);
+            // СОЗДАЁМ ECS СУЩНОСТЬ
+            EntityID birdID = entityManager.createEntity();
+            
+            // Transform
+            TransformComponent transform(groundPos);
+            entityManager.addTransform(birdID, transform);
+            
+            // Physics
+            PhysicsComponent physics(0.05f); // Лёгкая масса
+            physics.onGround = true;
+            entityManager.addPhysics(birdID, physics);
+            
+            // Behavior
+            BirdBehaviorComponent behavior;
+            behavior.location = ON_GROUND;
+            behavior.size = 0.25f + (rand() % 15) / 100.0f;
+            behavior.walkSpeed = 1.0f + (rand() % 50) / 100.0f;
+            
+            // Случайное начальное направление
+            float angle = (rand() % 628) / 100.0f;
+            behavior.currentDirection = Vec3(cos(angle), 0, sin(angle));
+            behavior.targetDirection = behavior.currentDirection;
+            
+            // Начальное состояние
+            if (rand() % 2 == 0) {
+                behavior.state = WALKING;
+                // pickNewWalkTarget будет вызван системой
+            } else {
+                behavior.state = PECKING;
+            }
+            
+            entityManager.addBirdBehavior(birdID, behavior);
+            
+            // Render
+            RenderComponent render;
+            render.color = Vec3(0.3f, 0.28f, 0.26f);
+            entityManager.addRender(birdID, render);
+            
+            birdEntities.push_back(birdID);
         }
     }
     
@@ -2364,7 +2904,7 @@ void renderLightBeam(const WindowLight& w, float alpha, const Vec3& cameraPos) c
     if (!buildings.empty()) {
         std::uniform_int_distribution<int> buildingDist(0, buildings.size() - 1);
         std::uniform_int_distribution<int> locationDist(0, 1);
-        std::uniform_int_distribution<int> sideDist(0, 3); // ← ДОБАВЬ
+        std::uniform_int_distribution<int> sideDist(0, 3);
         
         for (int i = 0; i < roofBirds; ++i) {
             const Building& building = buildings[buildingDist(rng)];
@@ -2373,25 +2913,56 @@ void renderLightBeam(const WindowLight& w, float alpha, const Vec3& cameraPos) c
             
             Vec3 roofPos;
             if (location == ON_ROOF_EDGE) {
-                // На краю крыши
-                int side = sideDist(rng); // ← ЗАМЕНИ rand() % 4
+                int side = sideDist(rng);
                 switch(side) {
-                    case 0: roofPos = Vec3(building.position.x + building.width/2, building.height, building.position.z); break;
-                    case 1: roofPos = Vec3(building.position.x - building.width/2, building.height, building.position.z); break;
-                    case 2: roofPos = Vec3(building.position.x, building.height, building.position.z + building.depth/2); break;
-                    case 3: roofPos = Vec3(building.position.x, building.height, building.position.z - building.depth/2); break;
+                    case 0: roofPos = Vec3(building.position.x + building.width/2, building.position.y + building.height, building.position.z); break;
+                    //                                                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ ЗАМЕНИ ТУТ
+                    case 1: roofPos = Vec3(building.position.x - building.width/2, building.position.y + building.height, building.position.z); break;
+                    //                                                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ И ТУТ
+                    case 2: roofPos = Vec3(building.position.x, building.position.y + building.height, building.position.z + building.depth/2); break;
+                    //                                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ И ТУТ
+                    case 3: roofPos = Vec3(building.position.x, building.position.y + building.height, building.position.z - building.depth/2); break;
+                    //                                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ И ТУТ
                 }
             } else {
-                // В центре крыши
                 roofPos = Vec3(
                     building.position.x + (posDist(rng) - config.world.chunkSize/2) * 0.2f,
-                    building.height,
+                    building.position.y + building.height,
                     building.position.z + (posDist(rng) - config.world.chunkSize/2) * 0.2f
                 );
             }
             
             Vec3 bounds(building.width * 0.4f, 0, building.depth * 0.4f);
-            birds.emplace_back(roofPos, location, bounds);
+            
+            // СОЗДАЁМ ECS СУЩНОСТЬ
+            EntityID birdID = entityManager.createEntity();
+            
+            TransformComponent transform(roofPos);
+            entityManager.addTransform(birdID, transform);
+            
+            PhysicsComponent physics(0.05f);
+            physics.onGround = false;
+            entityManager.addPhysics(birdID, physics);
+            
+            BirdBehaviorComponent behavior;
+            behavior.location = location;
+            behavior.size = 0.25f + (rand() % 15) / 100.0f;
+            behavior.walkSpeed = 1.0f + (rand() % 50) / 100.0f;
+            behavior.buildingBounds = bounds;
+            behavior.buildingCenter = Vec3(building.position.x, building.position.y + building.height, building.position.z);
+            behavior.state = SITTING;
+            
+            float angle = (rand() % 628) / 100.0f;
+            behavior.currentDirection = Vec3(cos(angle), 0, sin(angle));
+            behavior.targetDirection = behavior.currentDirection;
+            
+            entityManager.addBirdBehavior(birdID, behavior);
+            
+            RenderComponent render;
+            render.color = Vec3(0.3f, 0.28f, 0.26f);
+            entityManager.addRender(birdID, render);
+            
+            birdEntities.push_back(birdID);
         }
     }
 }
@@ -2405,18 +2976,6 @@ void update(float dt, const Vec3& playerPos, const Vec3& playerForward) {
     for (auto& b : buildings) {
         b.update(dt);
     }
-    
-    // Обновление птиц
-    for (auto& bird : birds) {
-        bird.update(dt, playerPos, playerForward);
-    }
-    
-    // Удаление улетевших птиц
-    birds.erase(
-        std::remove_if(birds.begin(), birds.end(),
-            [](const Bird& b) { return b.shouldRemove(); }),
-        birds.end()
-    );
 
     // ← ДОБАВЬ:
         for (auto& pile : snowPiles) {
@@ -2446,6 +3005,9 @@ void update(float dt, const Vec3& playerPos, const Vec3& playerForward) {
     void render(const Frustum& frustum, const Vec3& cameraPos, const LODSettings& lodSettings) const {
     Vec3 lightDir(0.3f, -1.0f, 0.5f); // Направление света
     lightDir = lightDir.normalized();
+    // ✅ ДОБАВЬ ЭТИ КОНСТАНТЫ в начало метода:
+const float HORIZONTAL_MARGIN = 3.0f;  // Запас по X, Z
+const float VERTICAL_MARGIN = 5.0f;
     
     // Тени от зданий
     for (auto& b : buildings) {
@@ -2458,13 +3020,6 @@ void update(float dt, const Vec3& playerPos, const Vec3& playerForward) {
     for (const auto& tree : trees) {
         if (frustum.sphereInFrustum(tree.position, tree.height)) {
             SimpleShadowSystem::renderBlobShadow(tree.position, tree.trunkRadius * 3.0f, 0.4f);
-        }
-    }
-    
-    // Тени от птиц
-    for (const auto& bird : birds) {
-        if (bird.state != FLYING_AWAY && bird.state != TAKING_OFF) {
-            SimpleShadowSystem::renderBlobShadow(bird.position, bird.size * 2.0f, 0.25f);
         }
     }
 
@@ -2480,8 +3035,13 @@ void update(float dt, const Vec3& playerPos, const Vec3& playerForward) {
         if (b.fadeAlpha <= 0.01f) continue;
         
         // ← FRUSTUM CULLING:
-        Vec3 bmin(b.position.x - b.width/2, 0, b.position.z - b.depth/2);
-        Vec3 bmax(b.position.x + b.width/2, b.height, b.position.z + b.depth/2);
+        // СТАЛО:
+Vec3 bmin(b.position.x - b.width/2 - HORIZONTAL_MARGIN, 
+          -VERTICAL_MARGIN, 
+          b.position.z - b.depth/2 - HORIZONTAL_MARGIN);
+Vec3 bmax(b.position.x + b.width/2 + HORIZONTAL_MARGIN, 
+          b.height + VERTICAL_MARGIN, 
+          b.position.z + b.depth/2 + HORIZONTAL_MARGIN);
         
         if (!frustum.boxInFrustum(bmin, bmax)) {
             culledBuildings++;
@@ -2535,14 +3095,6 @@ void update(float dt, const Vec3& playerPos, const Vec3& playerForward) {
             tree.render();
         }
     }
-    
-    // Птицы
-    glDisable(GL_LIGHTING);
-    for (const auto& bird : birds) {
-        if (frustum.sphereInFrustum(bird.position, 5.0f)) {
-            bird.render();
-        }
-    }
 
     // Снежные горки
         for (const auto& pile : snowPiles) {
@@ -2567,22 +3119,29 @@ void update(float dt, const Vec3& playerPos, const Vec3& playerForward) {
     }
     
     // ← ДОБАВЬ МЕТОД:
-    std::vector<Bird>& getBirds() { return birds; }
+    std::vector<EntityID>& getBirdEntities() { return birdEntities; }
 
-    // ← ДОБАВЬ: Рендер только окон (без зданий)
     void renderWindowsOnly(const Frustum& frustum, const Vec3& cameraPos, const LODSettings& lodSettings) const {
-        for (auto& b : buildings) {
-            if (b.fadeAlpha <= 0.5f) continue;
-            
-            float dist = (b.position - cameraPos).length();
-            Building& building = const_cast<Building&>(b);
-            building.updateLOD(dist, lodSettings);
-            
-            if (building.currentLOD == LOD_HIGH || building.currentLOD == LOD_MEDIUM) {
-                renderWindows(b, frustum, cameraPos);
-            }
+    for (auto& b : buildings) {
+        if (b.fadeAlpha <= 0.5f) continue;
+        
+        // ✅ ФИКС: Добавляем frustum culling для ЗДАНИЯ!
+        Vec3 bmin(b.position.x - b.width/2, 0, b.position.z - b.depth/2);
+        Vec3 bmax(b.position.x + b.width/2, b.height, b.position.z + b.depth/2);
+        
+        if (!frustum.boxInFrustum(bmin, bmax)) {
+            continue; // ✅ Здание не видно - окна тоже не рендерим!
+        }
+        
+        float dist = (b.position - cameraPos).length();
+        Building& building = const_cast<Building&>(b);
+        building.updateLOD(dist, lodSettings);
+        
+        if (building.currentLOD == LOD_HIGH || building.currentLOD == LOD_MEDIUM) {
+            renderWindows(b, frustum, cameraPos);
         }
     }
+}
     
     bool checkCollision(const Vec3& pos, float radius, Vec3& correction) const {
         bool collided = false;
@@ -2637,7 +3196,10 @@ private:
     const GameConfig& config;
     ChunkCoord lastPlayerChunk;
     VoronoiBiomeManager biomeManager; // ДОБАВЬ!
-    
+
+    EntityManager entityManager;            // ← ECS Manager
+BirdUpdateSystem birdUpdateSystem;      // ← Система обновления
+BirdRenderSystem birdRenderSystem;      // ← Система рендеринга
     ChunkCoord worldToChunk(const Vec3& worldPos) const {
         return {
             (int)std::floor(worldPos.x / config.world.chunkSize),
@@ -2673,8 +3235,10 @@ private:
 public:
 
     InfiniteWorld(const GameConfig& cfg) 
-        : config(cfg), lastPlayerChunk{0, 0}, 
-          biomeManager(cfg.world.worldSeed) {} // Передаём seed
+    : config(cfg), lastPlayerChunk{0, 0}, 
+      biomeManager(cfg.world.worldSeed),
+      birdUpdateSystem(entityManager),
+      birdRenderSystem(entityManager) {}
     
     void updatePlayerPosition(const Vec3& playerPos) {
         ChunkCoord playerChunk = worldToChunk(playerPos);
@@ -2685,7 +3249,7 @@ public:
                 
                 if (activeChunks.find(coord) == activeChunks.end()) {
                     auto chunk = std::make_unique<Chunk>(coord);
-                    chunk->generate(config, biomeManager); // Передаём biomeManager!
+                    chunk->generate(config, biomeManager, entityManager); // Передаём biomeManager!
                     activeChunks[coord] = std::move(chunk);
                 }
             }
@@ -2696,6 +3260,9 @@ public:
     }
     
     void update(float dt, const Vec3& playerPos, const Vec3& playerForward) {
+    // ОБНОВЛЕНИЕ ПТИЦ ЧЕРЕЗ ECS
+    birdUpdateSystem.update(dt, playerPos, playerForward);
+    
     std::vector<ChunkCoord> toErase;
     
     for (auto& [coord, chunk] : activeChunks) {
@@ -2714,7 +3281,11 @@ public:
     }
     
     for (const auto& coord : toErase) {
-        activeChunks.erase(coord);
+    auto it = activeChunks.find(coord);
+    if (it != activeChunks.end()) {
+        it->second->cleanupBirds(); // ← ДОБАВЬ ЭТОТ БЛОК
+    }
+    activeChunks.erase(coord);
     }
     
     // Очистка далёких городов
@@ -2735,7 +3306,10 @@ public:
     for (const auto& [coord, chunk] : activeChunks) {
         chunk->render(frustum, cameraPos, lodSettings);
     }
-    }
+    
+    // РЕНДЕРИНГ ПТИЦ ЧЕРЕЗ ECS
+    birdRenderSystem.render(frustum);
+}
 
     // ← ДОБАВЬ
     void renderWindowsOnly(const Frustum& frustum, const Vec3& cameraPos, const LODSettings& lodSettings) const {
@@ -2782,26 +3356,29 @@ public:
         }
         return nullptr;
     }
-    
-    // ← ДОБАВЬ:
+
     void checkSnowballBirdInteractions(SnowballManager& snowballMgr) {
-        for (auto& [coord, chunk] : activeChunks) {
-            auto& birds = chunk->getBirds();
-            auto interactions = snowballMgr.checkBirdInteractions(birds);
+    for (auto& [coord, chunk] : activeChunks) {
+        auto& birdIDs = chunk->getBirdEntities();
+        
+        for (EntityID birdID : birdIDs) {
+            auto* transform = entityManager.getTransform(birdID);
+            if (!transform) continue;
             
-            for (auto [birdIdx, isHit] : interactions) {
-                if (birdIdx < birds.size()) {
-                    if (isHit) {
-                        birds[birdIdx].hitBySnowball();
-                    } else {
-                        // Только пролетел рядом
-                        // Находим ближайший снежок для направления
-                        birds[birdIdx].scareBySnowball(birds[birdIdx].position);
-                    }
+            // Проверяем каждый снежок
+            for (const auto& sb : snowballMgr.getSnowballs()) {
+                if (!sb.active) continue;
+                
+                float dist;
+                if (sb.checkBirdHit(transform->position, dist)) {
+                    birdUpdateSystem.hitBySnowball(birdID);
+                } else if (sb.checkBirdNearby(transform->position, dist)) {
+                    birdUpdateSystem.scareBySnowball(birdID, sb.position);
                 }
             }
         }
     }
+}
 
     // ДОБАВЬ: для динамического тумана
     BiomeType getCurrentBiome(const Vec3& pos) const {
@@ -2955,6 +3532,8 @@ public:
         glDisable(GL_BLEND);
         glEnable(GL_LIGHTING);
     }
+
+    int getCount() const { return particles.size(); }
 };
 // ============================================================================
 // Земля
@@ -3000,6 +3579,8 @@ private:
     float collectCooldown;      // Кулдаун сбора
     float collectTimer;
 
+    CameraMode cameraMode;
+bool noclip;
 public:
 
     Player(Camera& cam, const GameConfig::PlayerConfig& cfg)
@@ -3014,19 +3595,54 @@ public:
           collectCooldown(0.5f),
           collectTimer(0) {     // ← ДОБАВЬ
         camera.setPosition(position);
+        // В конструкторе:
+cameraMode = CAMERA_FIRST_PERSON;
+noclip = false;
     }
-    
+
+    // Метод переключения:
+void toggleSpectatorMode() {
+    if (cameraMode == CAMERA_FIRST_PERSON) {
+        cameraMode = CAMERA_SPECTATOR;
+        noclip = true;
+        std::cout << "👻 Spectator mode ON (fly + noclip)" << std::endl;
+    } else {
+        cameraMode = CAMERA_FIRST_PERSON;
+        noclip = false;
+        std::cout << "🚶 First-person mode" << std::endl;
+    }
+}
+
+bool isSpectatorMode() const { return cameraMode == CAMERA_SPECTATOR; }
     void setWorld(InfiniteWorld* w) { world = w; }
     
     void handleKeyPress(int key, bool pressed) {
         keys[key] = pressed;
     }
-    
+
     void handleMouseMove(float deltaX, float deltaY) {
+        // Валидация: отсекаем аномально большие значения
+        const float maxDelta = MAX_MOUSE_DELTA;
+        
+        if (abs(deltaX) > maxDelta || abs(deltaY) > maxDelta) {
+            // Логируем подозрительное поведение
+            static int anomalyCount = 0;
+            anomalyCount++;
+            if (anomalyCount < 5) {  // Не спамим логами
+                std::cout << "⚠️  Anomalous mouse input detected: dx=" 
+                         << deltaX << ", dy=" << deltaY << std::endl;
+            }
+            
+            // Clamp к допустимым значениям
+            deltaX = std::max(-maxDelta, std::min(maxDelta, deltaX));
+            deltaY = std::max(-maxDelta, std::min(maxDelta, deltaY));
+        }
+        
+        // Применяем rotation с валидированными значениями
         camera.rotate(deltaX * config.mouseSensitivity, 
                      -deltaY * config.mouseSensitivity);
     }
-    
+
     // ← ДОБАВЬ ЭТИ МЕТОДЫ:
     void resetAllKeys() {
         keys.clear();
@@ -3047,10 +3663,41 @@ public:
     }
 
     void update(float dt) override {
-    // Обновление камеры
+    // Обновление камеры (ВСЕГДА!)
     camera.updateSmooth(dt);
     
-    // Определяем направление движения
+    // РЕЖИМ СПЕКТАТОРА
+    if (cameraMode == CAMERA_SPECTATOR) {
+        float speed = maxSpeed * 3.0f; // В 3 раза быстрее
+        
+        Vec3 forward = camera.getForward();
+        Vec3 right = camera.getRight();
+        Vec3 up(0, 1, 0);
+        
+        Vec3 movement(0, 0, 0);
+        
+        if (keys['w'] || keys['W']) movement += forward;
+        if (keys['s'] || keys['S']) movement -= forward;
+        if (keys['d'] || keys['D']) movement += right;
+        if (keys['a'] || keys['A']) movement -= right;
+        if (keys[' ']) movement += up; // Space = вверх
+        if (keys['c'] || keys['C']) movement -= up; // C = вниз
+        
+        if (movement.length() > 0.01f) {
+            movement = movement.normalized();
+            position += movement * speed * dt;
+        }
+        
+        camera.setPosition(position);
+        
+        if (world) {
+            world->updatePlayerPosition(position);
+        }
+        
+        return; // Выходим, остальное не нужно
+    }
+    
+    // ОБЫЧНЫЙ РЕЖИМ
     Vec3 inputDirection(0, 0, 0);
     Vec3 forward = camera.getForward();
     forward.y = 0;
@@ -3095,11 +3742,11 @@ public:
                 velocity = Vec3(0, 0, 0);
             }
         }
-
-        // Обновление кулдауна сбора
-        if (collectTimer > 0) {
-            collectTimer -= dt;
-        }
+    }
+    
+    // Обновление кулдауна сбора
+    if (collectTimer > 0) {
+        collectTimer -= dt;
     }
     
     // Применяем движение
@@ -3107,8 +3754,8 @@ public:
         Vec3 newPosition = position + velocity * dt;
         newPosition.y = config.height;
         
-        // Коллизии
-        if (world) {
+        // Коллизии (только если НЕ noclip!)
+        if (world && !noclip) {
             Vec3 correction;
             if (world->checkCollision(newPosition, config.radius, correction)) {
                 newPosition += correction;
@@ -3179,6 +3826,275 @@ public:
 };
 
 // ============================================================================
+// 🎵 АУДИО СИСТЕМА (OpenAL)
+// ============================================================================
+#include <AL/al.h>
+#include <AL/alc.h>
+#include <sndfile.h>
+#include <vector>
+#include <string>
+#include <map>
+
+class AudioSystem {
+private:
+    ALCdevice* device;
+    ALCcontext* context;
+    
+    struct Sound {
+        ALuint buffer;
+        std::string name;
+    };
+    
+    struct AudioSource {
+        ALuint source;
+        bool isMusic;
+        float baseVolume;
+        bool looping;
+    };
+    
+    std::map<std::string, Sound> sounds;
+    std::map<std::string, AudioSource> sources;
+    
+    float masterVolume;
+    float musicVolume;
+    float sfxVolume;
+    
+    bool loadWAV(const std::string& filename, ALuint& buffer) {
+        SF_INFO sfInfo;
+        SNDFILE* file = sf_open(filename.c_str(), SFM_READ, &sfInfo);
+        
+        if (!file) {
+            std::cerr << "❌ Failed to open audio file: " << filename << std::endl;
+            return false;
+        }
+        
+        std::vector<short> samples(sfInfo.frames * sfInfo.channels);
+        sf_readf_short(file, samples.data(), sfInfo.frames);
+        sf_close(file);
+        
+        ALenum format;
+        if (sfInfo.channels == 1) {
+            format = AL_FORMAT_MONO16;
+        } else if (sfInfo.channels == 2) {
+            format = AL_FORMAT_STEREO16;
+        } else {
+            std::cerr << "❌ Unsupported channel count: " << sfInfo.channels << std::endl;
+            return false;
+        }
+        
+        alGenBuffers(1, &buffer);
+        alBufferData(buffer, format, samples.data(), 
+                    samples.size() * sizeof(short), sfInfo.samplerate);
+        
+        ALenum error = alGetError();
+        if (error != AL_NO_ERROR) {
+            std::cerr << "❌ OpenAL error: " << error << std::endl;
+            return false;
+        }
+        
+        std::cout << "✅ Loaded: " << filename << " (" 
+                  << sfInfo.frames << " frames, " 
+                  << sfInfo.channels << " channels)" << std::endl;
+        
+        return true;
+    }
+    
+public:
+    AudioSystem() : device(nullptr), context(nullptr),
+                   masterVolume(1.0f), musicVolume(0.5f), sfxVolume(0.8f) {}
+    
+    ~AudioSystem() {
+        cleanup();
+    }
+    
+    bool initialize() {
+        device = alcOpenDevice(nullptr);
+        if (!device) {
+            std::cerr << "❌ Failed to open OpenAL device" << std::endl;
+            return false;
+        }
+        
+        context = alcCreateContext(device, nullptr);
+        if (!context) {
+            std::cerr << "❌ Failed to create OpenAL context" << std::endl;
+            alcCloseDevice(device);
+            return false;
+        }
+        
+        alcMakeContextCurrent(context);
+        
+        std::cout << "🔊 OpenAL initialized" << std::endl;
+        std::cout << "   Device: " << alcGetString(device, ALC_DEVICE_SPECIFIER) << std::endl;
+        
+        return true;
+    }
+    
+    void cleanup() {
+        for (auto& [name, src] : sources) {
+            alDeleteSources(1, &src.source);
+        }
+        sources.clear();
+        
+        for (auto& [name, snd] : sounds) {
+            alDeleteBuffers(1, &snd.buffer);
+        }
+        sounds.clear();
+        
+        if (context) {
+            alcMakeContextCurrent(nullptr);
+            alcDestroyContext(context);
+        }
+        
+        if (device) {
+            alcCloseDevice(device);
+        }
+        
+        std::cout << "🔇 Audio system cleaned up" << std::endl;
+    }
+    
+    bool loadSound(const std::string& name, const std::string& filename) {
+        if (sounds.find(name) != sounds.end()) {
+            std::cout << "⚠️  Sound '" << name << "' already loaded" << std::endl;
+            return true;
+        }
+        
+        Sound sound;
+        sound.name = name;
+        
+        if (!loadWAV(filename, sound.buffer)) {
+            return false;
+        }
+        
+        sounds[name] = sound;
+        return true;
+    }
+    
+    void createSource(const std::string& name, bool isMusic = false, bool looping = false) {
+        if (sources.find(name) != sources.end()) {
+            return;
+        }
+        
+        AudioSource src;
+        alGenSources(1, &src.source);
+        src.isMusic = isMusic;
+        src.baseVolume = isMusic ? musicVolume : sfxVolume;
+        src.looping = looping;
+        
+        alSourcef(src.source, AL_GAIN, src.baseVolume * masterVolume);
+        alSourcei(src.source, AL_LOOPING, looping ? AL_TRUE : AL_FALSE);
+        
+        sources[name] = src;
+    }
+    
+    void playSound(const std::string& soundName, const std::string& sourceName, 
+                   float volume = 1.0f, bool positional = false, 
+                   const Vec3& position = Vec3(0,0,0)) {
+        
+        auto soundIt = sounds.find(soundName);
+        if (soundIt == sounds.end()) {
+            std::cerr << "❌ Sound not found: " << soundName << std::endl;
+            return;
+        }
+        
+        auto sourceIt = sources.find(sourceName);
+        if (sourceIt == sources.end()) {
+            createSource(sourceName, false, false);
+            sourceIt = sources.find(sourceName);
+        }
+        
+        AudioSource& src = sourceIt->second;
+        
+        alSourcei(src.source, AL_BUFFER, soundIt->second.buffer);
+        alSourcef(src.source, AL_GAIN, volume * src.baseVolume * masterVolume);
+        
+        if (positional) {
+            alSourcei(src.source, AL_SOURCE_RELATIVE, AL_FALSE);
+            alSource3f(src.source, AL_POSITION, position.x, position.y, position.z);
+        } else {
+            alSourcei(src.source, AL_SOURCE_RELATIVE, AL_TRUE);
+            alSource3f(src.source, AL_POSITION, 0, 0, 0);
+        }
+        
+        alSourcePlay(src.source);
+    }
+    
+    void playMusic(const std::string& soundName, const std::string& sourceName = "music") {
+        createSource(sourceName, true, true);
+        playSound(soundName, sourceName, 1.0f, false);
+    }
+    
+    void stopSound(const std::string& sourceName) {
+        auto it = sources.find(sourceName);
+        if (it != sources.end()) {
+            alSourceStop(it->second.source);
+        }
+    }
+    
+    void pauseSound(const std::string& sourceName) {
+        auto it = sources.find(sourceName);
+        if (it != sources.end()) {
+            alSourcePause(it->second.source);
+        }
+    }
+    
+    void resumeSound(const std::string& sourceName) {
+        auto it = sources.find(sourceName);
+        if (it != sources.end()) {
+            ALint state;
+            alGetSourcei(it->second.source, AL_SOURCE_STATE, &state);
+            if (state == AL_PAUSED) {
+                alSourcePlay(it->second.source);
+            }
+        }
+    }
+    
+    bool isPlaying(const std::string& sourceName) {
+        auto it = sources.find(sourceName);
+        if (it != sources.end()) {
+            ALint state;
+            alGetSourcei(it->second.source, AL_SOURCE_STATE, &state);
+            return state == AL_PLAYING;
+        }
+        return false;
+    }
+    
+    void setListenerPosition(const Vec3& position, const Vec3& forward, const Vec3& up) {
+        alListener3f(AL_POSITION, position.x, position.y, position.z);
+        
+        ALfloat orientation[] = {
+            forward.x, forward.y, forward.z,
+            up.x, up.y, up.z
+        };
+        alListenerfv(AL_ORIENTATION, orientation);
+    }
+    
+    void setMasterVolume(float volume) {
+        masterVolume = std::max(0.0f, std::min(1.0f, volume));
+        updateAllVolumes();
+    }
+    
+    void setMusicVolume(float volume) {
+        musicVolume = std::max(0.0f, std::min(1.0f, volume));
+        updateAllVolumes();
+    }
+    
+    void setSFXVolume(float volume) {
+        sfxVolume = std::max(0.0f, std::min(1.0f, volume));
+        updateAllVolumes();
+    }
+    
+    void updateAllVolumes() {
+        for (auto& [name, src] : sources) {
+            float vol = src.isMusic ? musicVolume : sfxVolume;
+            alSourcef(src.source, AL_GAIN, vol * masterVolume);
+        }
+    }
+    
+    float getMasterVolume() const { return masterVolume; }
+    float getMusicVolume() const { return musicVolume; }
+    float getSFXVolume() const { return sfxVolume; }
+};
+// ============================================================================
 // Игровой мир
 // ============================================================================
 class GameWorld {
@@ -3217,13 +4133,26 @@ private:
 
     std::unique_ptr<SnowballManager> snowballManager; // ← ДОБАВЬ
     bool mouseLeftPressed; // ← ДОБАВЬ
+    std::unique_ptr<AudioSystem> audioSystem; // 🎵 АУДИО
 
+    // ✅ ДОБАВЬ:
+    std::unique_ptr<Logger> logger;
+    std::unique_ptr<MetricsCollector> metrics;
+    
+    int currentFPS;
 public:
     GameWorld() : lastTime(0), frameCount(0), fpsTimer(0), 
                   cursorLocked(true), ignoreNextMouseEvent(true), 
                   isFullscreen(false), windowPosX(100), windowPosY(100),
                   fogTransitionSpeed(0.5f) { // ← ДОБАВЬ (скорость перехода)
-        
+
+        // ✅ ДОБАВЬ В САМОМ НАЧАЛЕ:
+    logger = std::make_unique<Logger>("winterfall.log", LOG_INFO, true, true);
+    logger->info("🎮 WINTERFALL ENGINE - Starting...");
+    logger->info("Version: 1.0");
+    
+    metrics = std::make_unique<MetricsCollector>(*logger, 30.0f);
+
         centerX = config.display.width / 2;
         centerY = config.display.height / 2;
         
@@ -3247,14 +4176,37 @@ public:
         snowSystem->setWeather(weatherSystem.get()); // ← ДОБАВЬ
         
         debrisSystem = std::make_unique<DebrisSystem>(*weatherSystem, 120);
-
+        
+        // 🎵 ИНИЦИАЛИЗАЦИЯ АУДИО
+audioSystem = std::make_unique<AudioSystem>();
+if (!audioSystem->initialize()) {
+    std::cerr << "⚠️  Audio disabled" << std::endl;
+    audioSystem.reset();
+} else {
+    std::cout << "🎵 Audio ready!" << std::endl;
+    // РАСКОММЕНТИРУЙ КОГДА ДОБАВИШЬ ФАЙЛЫ:
+    audioSystem->loadSound("ambient", "sounds/snowfall.wav");
+    audioSystem->loadSound("wind", "sounds/34338__erh__wind.wav");
+    audioSystem->loadSound("throw", "sounds/493224__marchon11__throw.wav");
+    audioSystem->playMusic("ambient", "music");
+}
         setupLighting();
         updateFogTarget(player->getPosition()); // Начальная настройка
         applyFog();
 
         lastTime = glutGet(GLUT_ELAPSED_TIME) / 1000.0f;
+
+        logger->info("✅ GameWorld initialized successfully");
     }
 
+    ~GameWorld() {
+    if (metrics) {
+        metrics->generateFinalReport();
+    }
+    if (logger) {
+        logger->info("🎮 GameWorld shutting down");
+    }
+}
     void teleportToCity() {
         if (!player) return;
         
@@ -3449,7 +4401,21 @@ public:
             glutSetCursor(GLUT_CURSOR_INHERIT);
         }
     }
-    
+
+    void generateMetricsReport() {
+        if (metrics) {
+            Vec3 pos = player->getPosition();
+            BiomeType biome = infiniteWorld->getCurrentBiome(pos);
+            metrics->generateReport(
+                pos,
+                infiniteWorld->getActiveChunkCount(),
+                0,  // birds
+                snowSystem->getCount(),
+                currentFPS
+            );
+        }
+    }
+
     bool isCursorLocked() const { return cursorLocked; }
     void setIgnoreNextMouseEvent(bool ignore) { ignoreNextMouseEvent = ignore; }
     bool shouldIgnoreMouseEvent() const { return ignoreNextMouseEvent; }
@@ -3457,11 +4423,24 @@ public:
     int getCenterY() const { return centerY; }
     
     void update() {
-        float currentTime = glutGet(GLUT_ELAPSED_TIME) / 1000.0f;
-        float dt = currentTime - lastTime;
-        lastTime = currentTime;
-        
-        player->update(dt);
+    float currentTime = glutGet(GLUT_ELAPSED_TIME) / 1000.0f;
+    float dt = currentTime - lastTime;
+    lastTime = currentTime;
+    
+    // ✅ ФИКС: Ограничение deltaTime
+    const float MAX_DT = 0.1f;  // 100ms максимум
+    if (dt > MAX_DT) {
+        std::cout << "⚠️ Large dt: " << dt << "s → clamped to " << MAX_DT << std::endl;
+        dt = MAX_DT;
+    }
+    
+    // ✅ ФИКС: Пропуск кадра после паузы
+    if (dt > 1.0f) {
+        std::cout << "⚠️ Game paused, skipping frame (dt=" << dt << "s)" << std::endl;
+        return;
+    }
+    
+    player->update(dt);
 
         Vec3 playerPos = player->getPosition();
     Vec3 playerForward = camera->getForward(); // ← ДОБАВЬ
@@ -3481,22 +4460,51 @@ public:
         infiniteWorld->update(dt, playerPos, playerForward);
         snowSystem->setPlayerPosition(player->getPosition());
         snowSystem->update(dt);
-        
+
+        // 🎵 ОБНОВЛЕНИЕ СЛУШАТЕЛЯ
+if (audioSystem) {
+    audioSystem->setListenerPosition(
+        camera->getPosition(),
+        camera->getForward(),
+        camera->getUp()
+    );
+}
+        fpsTimer += dt;
         frameCount++;
         snowballManager->update(dt);
         infiniteWorld->checkSnowballBirdInteractions(*snowballManager);
         
-        // ← ОБНОВИ FPS display:
         if (fpsTimer >= 1.0f) {
-            Vec3 pos = player->getPosition();
-            std::string title = config.display.title + " | FPS: " + std::to_string(frameCount) +
-                              " | Snow: " + std::to_string(player->getSnowballCount()) + "/" + 
-                              std::to_string(player->getMaxSnowballs()) +
-                              " | Wind: " + std::to_string((int)(weatherSystem->getParams().windStrength * 100)) + "%";
-            glutSetWindowTitle(title.c_str());
-            frameCount = 0;
-            fpsTimer = 0;
+        Vec3 pos = player->getPosition();
+        
+        // Вычисляем FPS
+        currentFPS = frameCount;
+        
+        // ✅ Получаем текущий биом
+        BiomeType currentBiome = infiniteWorld->getCurrentBiome(pos);
+        
+        // ✅ Обновляем метрики
+        if (metrics) {
+            metrics->update(
+                1.0f,  // dt для метрик (1 секунда)
+                currentBiome,
+                pos,
+                infiniteWorld->getActiveChunkCount(),
+                0,  // TODO: получить количество птиц из entityManager
+                snowSystem->getCount(),  // Нужно добавить этот метод
+                currentFPS
+            );
         }
+        
+        std::string title = config.display.title + " | FPS: " + std::to_string(frameCount) +
+                          " | Snow: " + std::to_string(player->getSnowballCount()) + "/" + 
+                          std::to_string(player->getMaxSnowballs()) +
+                          " | Wind: " + std::to_string((int)(weatherSystem->getParams().windStrength * 100)) + "%";
+        glutSetWindowTitle(title.c_str());
+        
+        frameCount = 0;
+        fpsTimer = 0;
+    }
     }
     
     void render() {
@@ -3567,6 +4575,11 @@ public:
             Vec3 direction = camera->getForward();
             
             snowballManager->throwSnowball(origin, direction, 18.0f);
+
+            // 🎵 ЗВУК БРОСКА
+if (audioSystem) {
+    audioSystem->playSound("throw", "throw_sfx", 1.0f);
+}
         }
     }
     
@@ -3576,6 +4589,32 @@ public:
             handleThrowSnowball();
         }
     }
+
+    // 🎵 УПРАВЛЕНИЕ ЗВУКОМ
+void toggleMusic() {
+    if (!audioSystem) return;
+    if (audioSystem->isPlaying("music")) {
+        audioSystem->pauseSound("music");
+        std::cout << "🔇 Music paused" << std::endl;
+    } else {
+        audioSystem->resumeSound("music");
+        std::cout << "🔊 Music resumed" << std::endl;
+    }
+}
+
+void increaseVolume() {
+    if (!audioSystem) return;
+    float vol = audioSystem->getMasterVolume() + 0.1f;
+    audioSystem->setMasterVolume(vol);
+    std::cout << "🔊 Volume: " << (int)(vol * 100) << "%" << std::endl;
+}
+
+void decreaseVolume() {
+    if (!audioSystem) return;
+    float vol = audioSystem->getMasterVolume() - 0.1f;
+    audioSystem->setMasterVolume(vol);
+    std::cout << "🔉 Volume: " << (int)(vol * 100) << "%" << std::endl;
+}
 
     Player* getPlayer() { return player.get(); }
     const GameConfig& getConfig() const { return config; }
@@ -3601,6 +4640,21 @@ void reshapeCallback(int w, int h) {
 
 void keyboardCallback(unsigned char key, int x, int y) {
     if (key == 27) exit(0);
+
+    // V = Toggle spectator
+    if (key == 'v' || key == 'V') {
+        if (g_game && g_game->getPlayer()) {
+            g_game->getPlayer()->toggleSpectatorMode();
+        }
+        return;
+    }
+    // ✅ ДОБАВЬ:
+    // Ctrl+M - Manual metrics report
+    if (key == 13) { // Enter
+        g_game->generateMetricsReport();
+        return;
+    }
+    
     if (key == 'l' || key == 'L') {
         if (g_game) g_game->toggleCursorLock();
     }
@@ -3611,6 +4665,17 @@ void keyboardCallback(unsigned char key, int x, int y) {
     if (key == 'e' || key == 'E') {
         if (g_game) g_game->handleCollectSnow();
     }
+
+    // 🎵 УПРАВЛЕНИЕ ЗВУКОМ
+if (key == 'm' || key == 'M') {
+    if (g_game) g_game->toggleMusic();
+}
+if (key == '+' || key == '=') {
+    if (g_game) g_game->increaseVolume();
+}
+if (key == '-' || key == '_') {
+    if (g_game) g_game->decreaseVolume();
+}
     if (g_game && g_game->getPlayer()) {
         g_game->getPlayer()->handleKeyPress(key, true);
     }
@@ -3671,6 +4736,21 @@ void motionCallback(int x, int y) {
     if (abs(deltaX) <= 1 && abs(deltaY) <= 1) {
         return;
     }
+    
+    // Защита от экстремальных значений (баги драйверов, читы)    // ← ДОБАВЬ ВСЁ ЭТО
+    const int SANITY_CHECK = 2000;  // Больше размера любого экрана
+    if (abs(deltaX) > SANITY_CHECK || abs(deltaY) > SANITY_CHECK) {
+        // Логируем и игнорируем событие
+        static int insaneCount = 0;
+        if (insaneCount < 3) {
+            std::cout << "❌ Insane mouse delta rejected: dx=" 
+                     << deltaX << ", dy=" << deltaY << std::endl;
+            insaneCount++;
+        }
+        glutWarpPointer(centerX, centerY);
+        return;
+    }
+    // ← КОНЕЦ ДОБАВЛЕНИЯ
     
     // Игнорируем первое событие после захвата курсора
     if (g_game->shouldIgnoreMouseEvent()) {
@@ -3741,7 +4821,8 @@ int main(int argc, char** argv) {
     std::cout << "\n";
     
     glutInit(&argc, argv);
-    glutInitDisplayMode(GLUT_DOUBLE | GLUT_RGB | GLUT_DEPTH);
+    // В main(), перед glutCreateWindow():
+glutInitDisplayMode(GLUT_DOUBLE | GLUT_RGB | GLUT_DEPTH | GLUT_MULTISAMPLE);
     
     GameConfig config;
     glutInitWindowSize(config.display.width, config.display.height);
@@ -3753,7 +4834,9 @@ int main(int argc, char** argv) {
         std::cerr << "GLEW Error: " << glewGetErrorString(err) << std::endl;
         return -1;
     }
-    
+    // После glEnable(GL_DEPTH_TEST); добавь:
+glEnable(GL_MULTISAMPLE);
+glHint(GL_MULTISAMPLE_FILTER_HINT_NV, GL_NICEST);
     glEnable(GL_DEPTH_TEST);
     glClearColor(config.fogColor.r, config.fogColor.g, config.fogColor.b, 1.0f);
     glEnable(GL_BLEND);
